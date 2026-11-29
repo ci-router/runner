@@ -102,8 +102,8 @@ CI_ROUTER_LOCALHOST_CONFIG_EOF
   }
   ci_router_localhost_configure --check || exit 1
   if ! getent -s myhostname hosts app.localhost >/dev/null 2>&1; then
-    timeout --kill-after=5 30 apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=0 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 update -qq >/dev/null 2>&1 || exit 1
-    timeout --kill-after=5 30 apt-get -o DPkg::Lock::Timeout=5 -o Acquire::Retries=0 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y -qq --no-install-recommends libnss-myhostname >/dev/null 2>&1 || exit 1
+    timeout --kill-after=5 90 apt-get -o DPkg::Lock::Timeout=60 -o Acquire::Retries=0 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 update -qq >/dev/null 2>&1 || exit 1
+    timeout --kill-after=5 90 apt-get -o DPkg::Lock::Timeout=60 -o Acquire::Retries=0 -o Acquire::http::Timeout=10 -o Acquire::https::Timeout=10 install -y -qq --no-install-recommends libnss-myhostname >/dev/null 2>&1 || exit 1
   fi
   ci_router_localhost_configure || exit 1
 ); then

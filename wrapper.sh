@@ -15,8 +15,9 @@ ADMISSION=${CIROUTER_ADMISSION:-}
 MAX_JOB=${CIROUTER_MAX_JOB_SEC:-}
 PROBE_HOST=${CIROUTER_PROBE_HOST:-}
 HOST_PROBES=${CIROUTER_HOST_PROBES:-}
+case ${CIROUTER_DPKG_WAIT_SEC:-x} in *[!0-9]*) DPKG_WAIT= ;; *) DPKG_WAIT=",\"dpkgLockWaitSec\":$CIROUTER_DPKG_WAIT_SEC" ;; esac
 unset JIT_CONFIG CIROUTER_TELEMETRY_TOKEN CIROUTER_ADMISSION CIROUTER_MAX_JOB_SEC CIROUTER_PROBE_HOST
-unset CIROUTER_HOST_PROBES
+unset CIROUTER_DPKG_WAIT_SEC CIROUTER_HOST_PROBES
 export LC_ALL=C
 PROCFS=${CI_ROUTER_PROC:-/proc}
 TMPD=${CI_ROUTER_TMP:-/tmp}
@@ -830,7 +831,7 @@ guest_startup_field() {
     }') || return 0
   set -- $snapshot
   [ "$#" -eq 3 ] || return 0
-  printf ',"guestStartup":{"v":1,"uptimeAtWrapperStartMs":%s,"listenerFirstSeenOffsetMs":%s,"workerFirstSeenOffsetMs":%s}' "$1" "$2" "$3"
+  printf ',"guestStartup":{"v":1,"uptimeAtWrapperStartMs":%s,"listenerFirstSeenOffsetMs":%s,"workerFirstSeenOffsetMs":%s%s}' "$1" "$2" "$3" "$DPKG_WAIT"
 }
 # A single writer avoids overlapping heartbeat requests. At job end the wrapper sends it USR1: a tick's
 # sleep is a background child it waits for, so the signal ends a sleeping heartbeat at once, while one

@@ -198,7 +198,8 @@ rustup --version >/dev/null 2>&1
 mkdir -p /opt/actions-runner /opt/ci-router && cd /opt/actions-runner
 curl -fsSL -o runner.tar.gz https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-linux-x64-2.338.2.tar.gz
 echo "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40  runner.tar.gz" | sha256sum -c -
-tar xzf runner.tar.gz --strip-components=1
+# Root-owned, not the archive's uid 1001: the agents37 build manifest refuses binaries a non-root user owns.
+tar xzf runner.tar.gz --strip-components=1 --no-same-owner
 rm -f runner.tar.gz
 ICU_PKG=$(apt-cache search --names-only '^libicu[0-9]+$' | awk '{print $1}' | sort -V | tail -n 1)
 if [ -n "$ICU_PKG" ]; then apt_install --no-install-recommends "$ICU_PKG"; fi

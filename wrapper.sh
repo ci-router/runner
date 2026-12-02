@@ -1769,9 +1769,23 @@ function openDisk(st, un) {
 function fscryptctl(args, input) {
   return run('fscryptctl', args, { timeout: 20000, input: input });
 }
+// A kernel can take an Adiantum policy without the cipher, then refuse every write under it (ENOPKG): each policy
+// is kept only once a file can be written under it, and AES-256-XTS gets a fresh directory.
+function writable(dir) {
+  try {
+    fs.writeFileSync(dir + '/.cir-probe', '');
+    fs.rmSync(dir + '/.cir-probe');
+    return true;
+  } catch {
+    return false;
+  }
+}
 function setPolicy(id, dir) {
-  if (fscryptctl(['set_policy', '--contents=Adiantum', '--filenames=Adiantum', '--padding=32', id, dir]).ok) return true;
-  return fscryptctl(['set_policy', '--padding=32', id, dir]).ok;
+  if (fscryptctl(['set_policy', '--contents=Adiantum', '--filenames=Adiantum', '--padding=32', id, dir]).ok && writable(dir)) return true;
+  fs.rmSync(dir, { recursive: true, force: true });
+  mkdir(dir);
+  fs.chmodSync(dir, 0o700);
+  return fscryptctl(['set_policy', '--padding=32', id, dir]).ok && writable(dir);
 }
 function policyNames(id, dir) {
   const r = fscryptctl(['get_policy', dir]);
@@ -1792,7 +1806,7 @@ function openFscrypt(st, un) {
     mkdir(MOUNT);
     fs.chmodSync(MOUNT, 0o700);
     if (!setPolicy(id, MOUNT)) return 'format_failed';
-  } else if (!fs.existsSync(MOUNT) || !policyNames(id, MOUNT)) {
+  } else if (!fs.existsSync(MOUNT) || !policyNames(id, MOUNT) || !writable(MOUNT)) {
     return 'open_failed';
   }
   return null;

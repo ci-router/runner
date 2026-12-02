@@ -15,6 +15,8 @@ ENV ImageOS=ubuntu24 RUNNER_TOOL_CACHE=/opt/hostedtoolcache AGENT_TOOLSDIRECTORY
 # below go in the same layer and the bake removes the apt lists at its end, so no layer keeps them.
 # The same script bakes the VM images of the other providers. The pinned version and sha256 are in it.
 # No Docker in the image: a Docker job installs and starts it at boot (BAKED_DOCKER_START, docs/prebaked-images.md).
+# fscryptctl (briq named volumes, D28, docs/briq-volumes.md) is not packaged on Ubuntu 24.04: it is built here from
+# its pinned release tarball with the bake's build-essential.
 COPY --chmod=0755 bake.sh /tmp/bake.sh
 RUN apt-get update -qq \
   && apt-get install -y -qq --no-install-recommends \
@@ -22,6 +24,12 @@ RUN apt-get update -qq \
        >/dev/null \
   && /tmp/bake.sh \
   && rm -f /tmp/bake.sh \
+  && curl -fsSL -o /tmp/fscryptctl.tar.gz https://github.com/google/fscryptctl/archive/refs/tags/v1.3.0.tar.gz \
+  && echo "d9e2497866da4d0d8eb2dc126a9c18261b6de5aeb73dbccd18d51a6a6fd89b7b  /tmp/fscryptctl.tar.gz" | sha256sum -c - \
+  && tar xzf /tmp/fscryptctl.tar.gz -C /tmp \
+  && make -C /tmp/fscryptctl-1.3.0 VERSION=v1.3.0 fscryptctl >/dev/null \
+  && install -m 0755 /tmp/fscryptctl-1.3.0/fscryptctl /usr/local/bin/fscryptctl \
+  && rm -rf /tmp/fscryptctl.tar.gz /tmp/fscryptctl-1.3.0 \
   && mkdir -p /opt/hostedtoolcache
 COPY --chmod=0755 wrapper.sh /opt/actions-runner/wrapper.sh
 COPY --chmod=0755 entrypoint.sh /opt/ci-router/entrypoint.sh

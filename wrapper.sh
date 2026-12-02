@@ -23,6 +23,22 @@ PROCFS=${CI_ROUTER_PROC:-/proc}
 TMPD=${CI_ROUTER_TMP:-/tmp}
 INTERVAL=${CI_ROUTER_SAMPLE_SEC:-5}
 cd "${CI_ROUTER_DIR:-/opt/actions-runner}"
+# The volume boot blob (D25): read from its root-only file and unlinked before anything else runs. It is
+# never exported. If the file cannot be removed it is neutralised in steps (truncate, overwrite in place,
+# chmod 000), VOLUME_BOOT is cleared and the job runs without the volume.
+unset VOLUME_BOOT
+VOLUME_BOOT=$(cat .ci-router-volume 2>/dev/null || true)
+if ! rm -f .ci-router-volume 2>/dev/null || [ -e .ci-router-volume ]; then
+  vb_n=${#VOLUME_BOOT}
+  VOLUME_BOOT=
+  ( : > .ci-router-volume ) 2>/dev/null || true
+  if [ -s .ci-router-volume ]; then
+    awk -v n="${vb_n:-1}" 'BEGIN { while (i++ < n) printf "x" }' 2>/dev/null | dd of=.ci-router-volume conv=notrunc 2>/dev/null || true
+  fi
+  chmod 000 .ci-router-volume 2>/dev/null || true
+  unset vb_n
+  echo "ci-router: volume boot file not removed; running without the volume" >&2
+fi
 # A monotonic clock for every limit below: /proc/uptime does not jump when NTP or the hypervisor steps the
 # wall clock (a forward step would cut a healthy job at the "cap", a backward one would extend it).
 # Chosen once, so the readings are never mixed; without /proc/uptime it is the wall clock.
@@ -1104,6 +1120,1858 @@ TESTED="$PWD/ci-router-tested"
 if [ -n "$ADMISSION" ]; then printf '%s' "$ADMISSION" > ci-router-admission; fi
 export ACTIONS_RUNNER_HOOK_JOB_STARTED="$PWD/ci-router-job-started.sh"
 
+# D25 sticky volume (packages/runner/src/volume-steps.ts). Fail open: a failing step leaves the hook
+# registered above untouched. The blob goes into a 0600 file in a 0700 directory, through the builtin printf.
+VOL_DIR="$PWD/ci-router-volume"
+volume_prepare() {
+  [ -n "$VOLUME_BOOT" ] || return 1
+  rm -rf "$VOL_DIR" ci-router-volume-start.cjs ci-router-volume-completed.cjs ci-router-volume-end.cjs ci-router-volume-start.sh ci-router-volume-completed.sh || return 1
+  mkdir -m 0700 "$VOL_DIR" || return 1
+  ( umask 077 && printf '%s' "$VOLUME_BOOT" > "$VOL_DIR/boot" ) || return 1
+  chmod 0600 "$VOL_DIR/boot" || return 1
+  cat > ci-router-volume-start.cjs <<'CI_ROUTER_VOLUME_START_EOF' || return 1
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const childProcess = require('child_process');
+
+const E = process.env;
+const ROOT = E.CI_ROUTER_VOLUME_ROOT || '';
+let MOUNT = ROOT + "/mnt/ci-router-volume";
+let DIRS = {"cache":"/root/.cache","npm":"/root/.npm","cargo-registry":"/root/.cargo/registry","cargo-git":"/root/.cargo/git","go-mod":"/root/go/pkg/mod","gradle-caches":"/root/.gradle/caches","m2-repository":"/root/.m2/repository"};
+let DOCKER_DIR = ROOT + "/var/lib/docker";
+const GIT_DIR = ROOT + "/opt/actions-runner/_work/_ci-router-git";
+const FS_OUTER = ROOT + "/run/ci-router-outer";
+// briq named volumes (D28): the cache is an fscrypt directory on the briq's /ci volume, bound over the briq layout's
+// directories, and Docker is a plain background dockerd (no systemd in the image).
+let PLAIN_DOCKER = false;
+function useFscrypt() {
+  MOUNT = ROOT + "/run/ci-router-outer/.ci-router/cache";
+  DIRS = {"npm":"/ci/cache/npm","pnpm":"/ci/cache/pnpm","yarn":"/ci/cache/yarn","pip":"/ci/cache/pip","xdg":"/ci/cache/xdg","go-build":"/ci/cache/go-build","go-mod":"/ci/cache/go-mod","cargo-registry":"/ci/cache/cargo-registry","cargo-git":"/ci/cache/cargo-git","toolcache":"/ci/toolcache"};
+  DOCKER_DIR = ROOT + "/ci/docker";
+  PLAIN_DOCKER = true;
+}
+const MAPPER = 'ci-router-volume';
+const MAPPER_DEV = '/dev/mapper/' + MAPPER;
+const STATE_DIR = process.argv[2];
+const T0 = Date.now();
+const num = (name, dflt) => {
+  const n = Number(E[name]);
+  return Number.isFinite(n) && n > 0 ? n : dflt;
+};
+const RETRY_MS = num('CI_ROUTER_VOLUME_RETRY_MS', 1000);
+process.env.PATH = (E.PATH || '') + (E.CI_ROUTER_VOLUME_SBIN !== undefined ? E.CI_ROUTER_VOLUME_SBIN : ':/usr/local/sbin:/usr/sbin:/sbin');
+
+let deadline = T0;
+let timedOut = false;
+const left = () => deadline - Date.now();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const mkdir = (p) => fs.mkdirSync(p, { recursive: true });
+const gitEnv = Object.assign({}, process.env, { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' });
+
+function run(cmd, args, opts) {
+  const o = opts || {};
+  const budget = o.force ? o.timeout : Math.min(o.timeout, left());
+  if (!(budget > 0)) {
+    timedOut = true;
+    return { ok: false, out: '' };
+  }
+  const r = childProcess.spawnSync(cmd, args, {
+    input: o.input,
+    encoding: 'utf8',
+    timeout: budget,
+    killSignal: 'SIGKILL',
+    stdio: [o.input ? 'pipe' : 'ignore', 'pipe', 'ignore'],
+    env: o.env || process.env,
+  });
+  if (r.error && r.error.code === 'ETIMEDOUT') timedOut = true;
+  return { ok: !r.error && r.status === 0, out: r.stdout || '' };
+}
+const git = (args, opts) => run('git', args, Object.assign({ timeout: 15000, env: gitEnv }, opts || {}));
+
+function lookPath(name) {
+  const dirs = (process.env.PATH || '').split(':');
+  for (let i = 0; i < dirs.length; i++) {
+    if (!dirs[i]) continue;
+    try {
+      fs.accessSync(path.join(dirs[i], name), fs.constants.X_OK);
+      return true;
+    } catch (e) {
+      continue;
+    }
+  }
+  return false;
+}
+
+function saveState(st) {
+  const f = path.join(STATE_DIR, 'state.json');
+  fs.writeFileSync(f + '.tmp', JSON.stringify(st), { mode: 0o600 });
+  fs.renameSync(f + '.tmp', f);
+}
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'state.json'), 'utf8'));
+  } catch (e) {
+    return null;
+  }
+}
+function readBoot() {
+  const b = JSON.parse(Buffer.from(fs.readFileSync(path.join(STATE_DIR, 'boot'), 'utf8').trim(), 'base64').toString('utf8'));
+  if (!b || typeof b.api !== 'string' || typeof b.runId !== 'string' || typeof b.token !== 'string') throw new Error('boot');
+  return b;
+}
+
+async function report(boot, body) {
+  try {
+    const res = await fetch(boot.api + '/v1/runs/' + encodeURIComponent(boot.runId) + '/volume/report', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + boot.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(num('CI_ROUTER_VOLUME_REPORT_MS', 5000)),
+    });
+    await res.arrayBuffer();
+    return res.ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+function seedUrl() {
+  const server = (E.GITHUB_SERVER_URL || 'https://github.com').replace(/[/]+$/, '');
+  return E.GITHUB_REPOSITORY ? server + '/' + E.GITHUB_REPOSITORY : '';
+}
+
+// Docker 29 keeps image layers under /var/lib/containerd with its containerd image store, which is not on
+// the volume: pin the classic overlay2 store (everything under the Docker data root). Best effort.
+// Returns what to put back on a rollback ({ prev: the old text, or null when there was no file}), or
+// null when nothing was changed.
+const DAEMON_JSON = ROOT + '/etc/docker/daemon.json';
+
+function writeAtomic(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.ci-router-tmp';
+  fs.writeFileSync(tmp, text);
+  fs.renameSync(tmp, file);
+}
+
+// On a briq the driver is pinned too: overlayfs on an fscrypt directory must fail loudly (and roll back), never fall
+// back to the vfs driver unnoticed.
+function pinDockerStore() {
+  try {
+    let prev = null;
+    let cfg = {};
+    if (fs.existsSync(DAEMON_JSON)) {
+      prev = fs.readFileSync(DAEMON_JSON, 'utf8');
+      cfg = JSON.parse(prev);
+    }
+    if (typeof cfg !== 'object' || cfg === null || Array.isArray(cfg)) return null;
+    if (cfg.features !== undefined && (typeof cfg.features !== 'object' || cfg.features === null || Array.isArray(cfg.features))) return null;
+    const features = cfg.features || {};
+    const driver = PLAIN_DOCKER && cfg['storage-driver'] !== 'overlay2';
+    if (features['containerd-snapshotter'] === false && !driver) return null;
+    cfg.features = Object.assign({}, features, { 'containerd-snapshotter': false });
+    if (driver) cfg['storage-driver'] = 'overlay2';
+    writeAtomic(DAEMON_JSON, JSON.stringify(cfg) + '\n');
+    return { prev };
+  } catch (e) {
+    return null;
+  }
+}
+
+function restoreDockerStore(pinned) {
+  try {
+    if (pinned.prev === null) fs.unlinkSync(DAEMON_JSON);
+    else writeAtomic(DAEMON_JSON, pinned.prev);
+  } catch (e) {
+    return;
+  }
+}
+
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const dockerdRunning = () => run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).ok;
+// A briq's dockerd is a plain background process: stopped by signal, started again in its own session without the
+// runner's RUNNER_TRACKING_ID (the runner's orphan cleanup would kill it), and up only once the socket answers.
+function plainDockerStop() {
+  if (!dockerdRunning()) return true;
+  run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
+  const until = Date.now() + 20000;
+  while (Date.now() < until) {
+    if (!dockerdRunning()) return true;
+    pause(200);
+  }
+  return false;
+}
+function plainDockerStart() {
+  const env = Object.assign({}, process.env);
+  delete env.RUNNER_TRACKING_ID;
+  let out = 'ignore';
+  try {
+    out = fs.openSync(ROOT + '/var/log/dockerd.log', 'a');
+  } catch (e) {
+    out = 'ignore';
+  }
+  try {
+    childProcess.spawn('setsid', ['dockerd'], { detached: true, stdio: ['ignore', out, out], env: env }).unref();
+  } catch (e) {
+    return false;
+  }
+  const until = Date.now() + 20000;
+  while (Date.now() < until) {
+    if (run('docker', ['info'], { timeout: 5000, force: true }).ok) return true;
+    pause(300);
+  }
+  return false;
+}
+const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok);
+const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
+
+async function unmount(p) {
+  for (let i = 0; i < 3; i++) {
+    if (run('umount', [p], { timeout: 10000, force: true }).ok) return true;
+    if (i < 2) await sleep(RETRY_MS);
+  }
+  return false;
+}
+
+async function teardown(st, restartDocker) {
+  let fail = null;
+  const note = (reason) => {
+    if (!fail) fail = reason;
+  };
+  if (st.docker.bound && !st.docker.stopped) {
+    st.docker.stopped = true;
+    if (!dockerStop()) note('docker_failed');
+  }
+  for (let i = st.binds.length - 1; i >= 0; i--) {
+    if (await unmount(st.binds[i])) {
+      if (st.binds[i] === DOCKER_DIR) st.docker.bound = false;
+      st.binds.splice(i, 1);
+    } else {
+      note('unmount_failed');
+    }
+  }
+  if (restartDocker && st.docker.pinned) {
+    restoreDockerStore(st.docker.pinned);
+    st.docker.pinned = null;
+  }
+  if (st.docker.stopped && restartDocker && st.docker.wasActive) {
+    if (dockerStart()) st.docker.stopped = false;
+    else note('docker_failed');
+  }
+  if (st.mounted) {
+    if (await unmount(MOUNT)) st.mounted = false;
+    else note('unmount_failed');
+  }
+  if (st.mapped && !st.mounted) {
+    if (run('cryptsetup', ['close', MAPPER], { timeout: 15000, force: true }).ok) st.mapped = false;
+    else note('close_failed');
+  }
+  // Nothing reaches the disk in plaintext either way: a key the kernel cannot drop yet (files still open) is no failure.
+  if (st.fscrypt && st.binds.length === 0) {
+    run('fscryptctl', ['remove_key', st.fscrypt.keyId, FS_OUTER], { timeout: 15000, force: true });
+    st.fscrypt = null;
+  }
+  saveState(st);
+  return fail;
+}
+
+// Archive boots keep the unpacked cache as a plain directory: delete it, but only once nothing is bound from
+// it (removing a source while its bind mounts are live would empty the job's directories).
+function removePlaintext(st, ms) {
+  if (!st.archive || !st.extracted || st.binds.length > 0) return;
+  if (run('rm', ['-rf', MOUNT], { timeout: ms, force: true }).ok) {
+    st.extracted = false;
+    saveState(st);
+  }
+}
+
+function watchdog(ms) {
+  setTimeout(() => process.exit(0), ms);
+}
+process.on('unhandledRejection', () => process.exit(0));
+
+const UNLOCK_MS = num('CI_ROUTER_VOLUME_UNLOCK_MS', 20000);
+const HTTP_MS = num('CI_ROUTER_VOLUME_HTTP_MS', 10000);
+const ARCHIVE_MAX_BYTES = 20 * 1024 * 1024 * 1024;
+
+async function unlock(boot, claims) {
+  const url = boot.api + '/v1/runs/' + encodeURIComponent(boot.runId) + '/volume/unlock';
+  const until = Math.min(Date.now() + UNLOCK_MS, deadline);
+  for (;;) {
+    const remaining = until - Date.now();
+    if (remaining <= 0) return { reason: 'unlock_timeout' };
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + boot.token, 'content-type': 'application/json' },
+        body: JSON.stringify(claims),
+        signal: AbortSignal.timeout(Math.min(remaining, HTTP_MS)),
+      });
+    } catch (e) {
+      return { reason: e && e.name === 'TimeoutError' ? 'unlock_timeout' : 'unlock_error' };
+    }
+    if (res.status === 409) {
+      try {
+        await res.arrayBuffer();
+      } catch (e) {
+        return { reason: 'unlock_error' };
+      }
+      await sleep(Math.min(RETRY_MS, Math.max(0, until - Date.now())));
+      continue;
+    }
+    if (res.status >= 400 && res.status < 500) return { reason: 'unlock_refused' };
+    if (res.status !== 200) return { reason: 'unlock_error' };
+    try {
+      const body = await res.json();
+      const key = Buffer.from(String(body.key), 'base64');
+      const ok =
+        key.length === (boot.kind === 'fscrypt' ? 64 : 32) &&
+        typeof body.fresh === 'boolean' &&
+        typeof body.writable === 'boolean' &&
+        typeof body.mirror === 'string' &&
+        /^[0-9A-Za-z_-]+[.]git$/.test(body.mirror);
+      if (!ok) return { reason: 'unlock_error' };
+      const answer = { key: key, fresh: body.fresh, writable: body.writable, mirror: body.mirror };
+      if (Number.isSafeInteger(body.maxBytes) && body.maxBytes > 0) answer.maxBytes = body.maxBytes;
+      if (boot.kind !== 'archive') return answer;
+      const a = body.archive;
+      const sized = body.fresh || (a && Number.isSafeInteger(a.bytes) && a.bytes > 0 && typeof a.sha256 === 'string' && /^[0-9a-f]{64}$/.test(a.sha256));
+      if (!a || typeof a.aad !== 'string' || a.aad.length === 0 || !sized) return { reason: 'unlock_error' };
+      const max = Number.isSafeInteger(a.maxBytes) && a.maxBytes > 0 ? a.maxBytes : ARCHIVE_MAX_BYTES;
+      answer.archive = { aad: a.aad, bytes: a.bytes, sha256: a.sha256, maxBytes: max };
+      return answer;
+    } catch (e) {
+      return { reason: 'unlock_error' };
+    }
+  }
+}
+const forkCrypto = require('crypto');
+const FORK_MAGIC = Buffer.from([0x43, 0x49, 0x52, 0x46, 0x31, 0x0a]);
+const FORK_SALT_BYTES = 16;
+const FORK_TAG_BYTES = 16;
+const FORK_CHUNK = 1048576;
+const FORK_HEAD_BYTES = FORK_MAGIC.length + FORK_SALT_BYTES;
+const FORK_INFO = 'ci-router-fork-cipher/v1';
+
+class ForkAcc {
+  constructor() {
+    this.parts = [];
+    this.len = 0;
+  }
+  push(b) {
+    if (b.length === 0) return;
+    this.parts.push(b);
+    this.len += b.length;
+  }
+  take(n) {
+    if (n === 0) return Buffer.alloc(0);
+    const first = this.parts[0];
+    this.len -= n;
+    if (first.length === n) {
+      this.parts.shift();
+      return first;
+    }
+    if (first.length > n) {
+      this.parts[0] = first.subarray(n);
+      return first.subarray(0, n);
+    }
+    const out = Buffer.allocUnsafe(n);
+    let off = 0;
+    while (off < n) {
+      const p = this.parts[0];
+      const m = Math.min(p.length, n - off);
+      p.copy(out, off, 0, m);
+      off += m;
+      if (m === p.length) this.parts.shift();
+      else this.parts[0] = p.subarray(m);
+    }
+    return out;
+  }
+}
+
+function forkSubkey(key, salt) {
+  if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error('key');
+  return Buffer.from(forkCrypto.hkdfSync('sha256', key, salt, FORK_INFO, 32));
+}
+function forkNonce(n) {
+  const b = Buffer.alloc(12);
+  b.writeUInt32BE(Math.floor(n / 4294967296), 4);
+  b.writeUInt32BE(n % 4294967296, 8);
+  return b;
+}
+function forkAad(aad, last) {
+  return Buffer.concat([Buffer.from(aad, 'utf8'), Buffer.from([0, last ? 1 : 0])]);
+}
+
+async function* forkDecrypt(key, aad, input) {
+  const full = FORK_CHUNK + FORK_TAG_BYTES;
+  const acc = new ForkAcc();
+  let sub = null;
+  let n = 0;
+  const open = (ct, last) => {
+    if (ct.length < FORK_TAG_BYTES) throw new Error('short');
+    const d = forkCrypto.createDecipheriv('aes-256-gcm', sub, forkNonce(n++), { authTagLength: FORK_TAG_BYTES });
+    d.setAAD(forkAad(aad, last));
+    d.setAuthTag(ct.subarray(ct.length - FORK_TAG_BYTES));
+    const out = d.update(ct.subarray(0, ct.length - FORK_TAG_BYTES));
+    d.final();
+    return out;
+  };
+  for await (const piece of input) {
+    acc.push(piece);
+    if (!sub) {
+      if (acc.len < FORK_HEAD_BYTES) continue;
+      const head = acc.take(FORK_HEAD_BYTES);
+      if (!head.subarray(0, FORK_MAGIC.length).equals(FORK_MAGIC)) throw new Error('magic');
+      sub = forkSubkey(key, head.subarray(FORK_MAGIC.length));
+    }
+    while (acc.len > full) yield open(acc.take(full), false);
+  }
+  if (!sub || acc.len < FORK_TAG_BYTES) throw new Error('short');
+  const plain = open(acc.take(acc.len), true);
+  if (plain.length === 0 && n > 1) throw new Error('empty last chunk');
+  yield plain;
+}
+
+function forkClosed(child) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (code) => {
+      if (settled) return;
+      settled = true;
+      resolve(code);
+    };
+    child.on('error', () => done(-1));
+    child.on('close', (code) => done(code === null ? -1 : code));
+    if (child.stdin) child.stdin.on('error', () => {});
+    if (child.stdout) child.stdout.on('error', () => {});
+  });
+}
+function forkWrite(stream, buf) {
+  return new Promise((resolve, reject) => {
+    if (!stream || stream.destroyed || stream.writableEnded) {
+      reject(new Error('closed'));
+      return;
+    }
+    const fail = () => reject(new Error('closed'));
+    stream.once('error', fail);
+    stream.once('close', fail);
+    stream.write(buf, (err) => {
+      stream.off('error', fail);
+      stream.off('close', fail);
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+function forkLines(buf) {
+  let n = 0;
+  for (let i = buf.indexOf(10); i !== -1; i = buf.indexOf(10, i + 1)) n++;
+  return n;
+}
+function forkKill(a, b) {
+  for (const c of [a, b]) {
+    try {
+      c.kill('SIGKILL');
+      if (c.stdin) c.stdin.destroy();
+    } catch (e) {
+      continue;
+    }
+  }
+}
+const FORK_BASE = ROOT + "/var/lib/ci-router-fork";
+const FORK_CIPHER = ROOT + "/var/lib/ci-router-fork/cache.enc";
+const FORK_OUT = ROOT + "/var/lib/ci-router-fork/out";
+const FORK_PART = 67108864;
+const FORK_MAX_ENTRIES = num('CI_ROUTER_FORK_MAX_ENTRIES', 4000000);
+
+async function forkUnpack(key, archive) {
+  const { Transform, pipeline } = require('stream');
+  let size;
+  try {
+    size = fs.statSync(FORK_CIPHER).size;
+  } catch (e) {
+    return 'verify_failed';
+  }
+  if (size !== archive.bytes) return 'verify_failed';
+  try {
+    const hash = forkCrypto.createHash('sha256');
+    for await (const c of fs.createReadStream(FORK_CIPHER)) hash.update(c);
+    if (hash.digest('hex') !== archive.sha256) return 'verify_failed';
+  } catch (e) {
+    return 'verify_failed';
+  }
+  const tar = childProcess.spawn('tar', ['-x', '-v', '-p', '--numeric-owner', '--xattrs', '--xattrs-include=*', '-C', MOUNT, '-f', '-'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const zstd = childProcess.spawn('zstd', ['-d', '-q', '-c'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const closed = [forkClosed(tar), forkClosed(zstd)];
+  let over = false;
+  let plainBytes = 0;
+  let entries = 0;
+  const meter = new Transform({
+    transform(chunk, enc, cb) {
+      plainBytes += chunk.length;
+      if (plainBytes > archive.maxBytes) {
+        cb(new Error('cap'));
+        return;
+      }
+      cb(null, chunk);
+    },
+  });
+  meter.on('error', () => {
+    over = true;
+    forkKill(tar, zstd);
+  });
+  tar.stdout.on('data', (c) => {
+    entries += forkLines(c);
+    if (entries > FORK_MAX_ENTRIES) {
+      over = true;
+      forkKill(tar, zstd);
+    }
+  });
+  // pipeline, not pipe: a tar stdin that closes early must destroy zstd.stdout too, or its unread output keeps zstd from ever closing.
+  if (zstd.stdout && tar.stdin) pipeline(zstd.stdout, meter, tar.stdin, () => {});
+  // A tar that dies mid-stream stops reading: zstd would block on a full pipe and we on zstd.
+  closed[0].then((code) => {
+    if (code !== 0) forkKill(tar, zstd);
+  });
+  const killer = setTimeout(() => {
+    timedOut = true;
+    forkKill(tar, zstd);
+  }, Math.max(0, left()));
+  let ok = true;
+  try {
+    for await (const plain of forkDecrypt(key, archive.aad, fs.createReadStream(FORK_CIPHER))) await forkWrite(zstd.stdin, plain);
+    zstd.stdin.end();
+  } catch (e) {
+    ok = false;
+    forkKill(tar, zstd);
+  }
+  const codes = await Promise.all(closed);
+  clearTimeout(killer);
+  return ok && !over && codes[0] === 0 && codes[1] === 0 ? null : 'extract_failed';
+}
+
+const START_MS = num('CI_ROUTER_VOLUME_START_MS', 45000);
+const ARCHIVE_START_MS = num('CI_ROUTER_VOLUME_START_MS', 105000);
+
+function rootDisk() {
+  if (E.CI_ROUTER_VOLUME_ROOT_DISK) return E.CI_ROUTER_VOLUME_ROOT_DISK;
+  try {
+    const dev = fs.statSync('/', { bigint: true }).dev;
+    const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn);
+    const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+    const real = fs.realpathSync('/sys/dev/block/' + major + ':' + minor);
+    return path.basename(fs.existsSync(path.join(real, 'partition')) ? path.dirname(real) : real);
+  } catch (e) {
+    return null;
+  }
+}
+
+function findDevice() {
+  if (E.CI_ROUTER_VOLUME_DEVICE) return { dev: E.CI_ROUTER_VOLUME_DEVICE };
+  const root = rootDisk();
+  if (!root) return { reason: 'no_device' };
+  const dir = E.CI_ROUTER_VOLUME_BYID || '/dev/disk/by-id';
+  let names;
+  try {
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    return { reason: 'no_device' };
+  }
+  const found = [];
+  for (const name of names) {
+    if (name.indexOf('nvme-Amazon_Elastic_Block_Store_') !== 0 || name.indexOf('-part') >= 0) continue;
+    let real;
+    try {
+      real = fs.realpathSync(path.join(dir, name));
+    } catch (e) {
+      continue;
+    }
+    if (path.basename(real) === root || found.indexOf(real) >= 0) continue;
+    found.push(real);
+  }
+  if (found.length === 0) return { reason: 'no_device' };
+  if (found.length > 1) return { reason: 'many_devices' };
+  return { dev: found[0] };
+}
+
+function bindDir(st, src, dst, fresh) {
+  mkdir(src);
+  mkdir(dst);
+  if (fresh && !run('cp', ['-a', dst + '/.', src + '/'], { timeout: 30000 }).ok) return false;
+  if (!run('mount', ['--bind', src, dst], { timeout: 10000 }).ok) return false;
+  st.binds.push(dst);
+  saveState(st);
+  return true;
+}
+
+function seed(mirror) {
+  const ws = E.GITHUB_WORKSPACE;
+  const url = seedUrl();
+  if (!ws || !url) return false;
+  const mirrorDir = path.join(MOUNT, 'git', mirror);
+  if (!fs.existsSync(path.join(mirrorDir, 'HEAD'))) return false;
+  let entries = [];
+  try {
+    entries = fs.readdirSync(ws);
+  } catch (e) {
+    entries = [];
+  }
+  if (entries.length > 0) return false;
+  const tip = git(['--git-dir', mirrorDir, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
+  const sha = tip.out.trim();
+  if (!tip.ok || !/^[0-9a-f]{40,64}$/.test(sha)) return false;
+  mkdir(ws);
+  try {
+    if (!git(['-C', ws, 'init', '-q']).ok) throw new Error('init');
+    const objects = path.join(ws, '.git', 'objects');
+    mkdir(path.join(objects, 'info'));
+    const rel = path.relative(objects, path.join(GIT_DIR, mirror, 'objects'));
+    fs.writeFileSync(path.join(objects, 'info', 'alternates'), rel + String.fromCharCode(10));
+    if (!git(['-C', ws, 'remote', 'add', 'origin', url]).ok) throw new Error('remote');
+    if (!git(['-C', ws, 'update-ref', '--no-deref', 'HEAD', sha]).ok) throw new Error('ref');
+  } catch (e) {
+    fs.rmSync(path.join(ws, '.git'), { recursive: true, force: true });
+    throw e;
+  }
+  return true;
+}
+
+function openDisk(st, un) {
+  if (!lookPath('cryptsetup')) return 'no_cryptsetup';
+  const found = findDevice();
+  if (found.reason) return found.reason;
+  const dev = found.dev;
+  const crypt = (args) => run('cryptsetup', args, { timeout: 20000, input: un.key });
+  if (un.fresh) {
+    const format = ['luksFormat', '--type', 'luks2', '--cipher', 'aes-xts-plain64', '--key-size', '512', '--pbkdf', 'pbkdf2', '--pbkdf-force-iterations', '1000', '--batch-mode', '--key-file', '-', dev];
+    if (!crypt(format).ok) return 'format_failed';
+  }
+  st.mapped = true;
+  saveState(st);
+  if (!crypt(['open', '--type', 'luks2', '--key-file', '-', dev, MAPPER]).ok) {
+    st.mapped = false;
+    saveState(st);
+    return 'open_failed';
+  }
+  if (un.fresh && !run('mkfs.ext4', ['-q', MAPPER_DEV], { timeout: 60000 }).ok) return 'mkfs_failed';
+  mkdir(MOUNT);
+  if (!run('mount', ['-o', 'noatime', MAPPER_DEV, MOUNT], { timeout: 15000 }).ok) return 'mount_failed';
+  st.mounted = true;
+  saveState(st);
+  return null;
+}
+
+// briq named volumes (D28): no device. The key goes to the kernel (fscryptctl add_key, on stdin), and the cache is the
+// fscrypt directory MOUNT on the volume: created with a v2 policy under that key on a fresh run, and on a restored run
+// accepted only with a v2 policy that names the key and none of the flags that weaken it.
+function fscryptctl(args, input) {
+  return run('fscryptctl', args, { timeout: 20000, input: input });
+}
+function setPolicy(id, dir) {
+  if (fscryptctl(['set_policy', '--contents=Adiantum', '--filenames=Adiantum', '--padding=32', id, dir]).ok) return true;
+  return fscryptctl(['set_policy', '--padding=32', id, dir]).ok;
+}
+function policyNames(id, dir) {
+  const r = fscryptctl(['get_policy', dir]);
+  if (!r.ok) return false;
+  const m = /Master key identifier:\s*([0-9a-f]{32})/.exec(r.out);
+  return /Policy version:\s*2\b/.test(r.out) && m !== null && m[1] === id && !/IV_INO_LBLK|DIRECT_KEY/i.test(r.out);
+}
+function openFscrypt(st, un) {
+  if (!lookPath('fscryptctl')) return 'no_fscrypt';
+  if (!run('mountpoint', ['-q', FS_OUTER], { timeout: 5000 }).ok) return 'mount_failed';
+  const added = fscryptctl(['add_key', FS_OUTER], un.key);
+  const id = added.out.trim();
+  if (!added.ok || !/^[0-9a-f]{32}$/.test(id)) return 'open_failed';
+  st.fscrypt = { keyId: id };
+  saveState(st);
+  if (un.fresh) {
+    fs.rmSync(MOUNT, { recursive: true, force: true });
+    mkdir(MOUNT);
+    fs.chmodSync(MOUNT, 0o700);
+    if (!setPolicy(id, MOUNT)) return 'format_failed';
+  } else if (!fs.existsSync(MOUNT) || !policyNames(id, MOUNT)) {
+    return 'open_failed';
+  }
+  return null;
+}
+
+// The fork warm start: no device. The cache is unpacked from the sealed archive into a plain root-only directory.
+async function unpackArchive(st, un) {
+  st.archive = true;
+  mkdir(MOUNT);
+  fs.chmodSync(MOUNT, 0o700);
+  st.extracted = true;
+  saveState(st);
+  if (un.fresh) return null;
+  const bad = await forkUnpack(un.key, un.archive);
+  un.key.fill(0);
+  fs.chmodSync(MOUNT, 0o700);
+  return bad;
+}
+
+async function mountAll(boot, st, claims) {
+  const un = await unlock(boot, claims);
+  if (un.reason) return un.reason;
+  st.writable = un.writable;
+  st.mirror = un.mirror;
+  st.maxBytes = un.maxBytes || 0;
+  saveState(st);
+
+  const opened =
+    boot.kind === 'archive' ? await unpackArchive(st, un) : boot.kind === 'fscrypt' ? openFscrypt(st, un) : openDisk(st, un);
+  un.key.fill(0);
+  if (opened) return opened;
+
+  for (const name of Object.keys(DIRS)) {
+    if (!bindDir(st, path.join(MOUNT, 'data', name), ROOT + DIRS[name], un.fresh)) return 'bind_failed';
+  }
+
+  if (lookPath('docker')) {
+    st.docker.wasActive = PLAIN_DOCKER ? dockerdRunning() : run('systemctl', ['is-active', '--quiet', 'docker.service'], { timeout: 10000 }).ok;
+    st.docker.stopped = true;
+    saveState(st);
+    if (!dockerStop()) return 'docker_failed';
+    if (!bindDir(st, path.join(MOUNT, 'data', 'docker'), DOCKER_DIR, un.fresh)) return 'docker_failed';
+    st.docker.bound = true;
+    saveState(st);
+    st.docker.pinned = pinDockerStore();
+    saveState(st);
+    if (st.docker.wasActive && !dockerStart()) return 'docker_failed';
+    st.docker.stopped = false;
+    saveState(st);
+  }
+
+  if (!bindDir(st, path.join(MOUNT, 'git'), GIT_DIR, un.fresh)) return 'bind_failed';
+
+  try {
+    st.seeded = seed(un.mirror);
+  } catch (e) {
+    return 'seed_failed';
+  }
+  return null;
+}
+
+async function main() {
+  const st = { ok: false, kind: '', writable: false, mapped: false, mounted: false, archive: false, extracted: false, fscrypt: null, maxBytes: 0, mirror: '', seeded: false, binds: [], docker: { wasActive: false, stopped: false, bound: false } };
+  let boot;
+  try {
+    mkdir(STATE_DIR);
+    boot = readBoot();
+    if (boot.kind === 'fscrypt') useFscrypt();
+    st.kind = boot.kind || '';
+    deadline = T0 + (boot.kind === 'archive' ? ARCHIVE_START_MS : START_MS);
+    watchdog(deadline - T0 + 15000);
+    saveState(st);
+  } catch (e) {
+    return;
+  }
+  const claims = { repositoryId: Number(E.GITHUB_REPOSITORY_ID), runId: Number(E.GITHUB_RUN_ID), runAttempt: Number(E.GITHUB_RUN_ATTEMPT) };
+  let reason = null;
+  try {
+    if (typeof process.getuid === 'function' && process.getuid() !== 0 && !ROOT) reason = 'other';
+    else if (![claims.repositoryId, claims.runId, claims.runAttempt].every((n) => Number.isInteger(n) && n > 0)) reason = 'unlock_error';
+    else reason = await mountAll(boot, st, claims);
+  } catch (e) {
+    reason = 'other';
+  }
+  if (reason) {
+    const why = timedOut ? 'timeout' : reason;
+    try {
+      await teardown(st, true);
+      removePlaintext(st, 30000);
+    } catch (e) {
+      st.ok = false;
+    }
+    st.ok = false;
+    saveState(st);
+    console.log('ci-router: volume not used (' + why + '); the job runs cold');
+    await report(boot, { phase: 'mount_failed', reason: why, ms: Date.now() - T0 });
+    return;
+  }
+  st.ok = true;
+  saveState(st);
+  console.log('ci-router: volume mounted' + (st.seeded ? ' (workspace seeded)' : ''));
+  await report(boot, { phase: 'mounted', seeded: st.seeded, ms: Date.now() - T0 });
+}
+
+main().then(() => process.exit(0), () => process.exit(0));
+CI_ROUTER_VOLUME_START_EOF
+  cat > ci-router-volume-completed.cjs <<'CI_ROUTER_VOLUME_COMPLETED_EOF' || return 1
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const childProcess = require('child_process');
+
+const E = process.env;
+const ROOT = E.CI_ROUTER_VOLUME_ROOT || '';
+let MOUNT = ROOT + "/mnt/ci-router-volume";
+let DIRS = {"cache":"/root/.cache","npm":"/root/.npm","cargo-registry":"/root/.cargo/registry","cargo-git":"/root/.cargo/git","go-mod":"/root/go/pkg/mod","gradle-caches":"/root/.gradle/caches","m2-repository":"/root/.m2/repository"};
+let DOCKER_DIR = ROOT + "/var/lib/docker";
+const GIT_DIR = ROOT + "/opt/actions-runner/_work/_ci-router-git";
+const FS_OUTER = ROOT + "/run/ci-router-outer";
+// briq named volumes (D28): the cache is an fscrypt directory on the briq's /ci volume, bound over the briq layout's
+// directories, and Docker is a plain background dockerd (no systemd in the image).
+let PLAIN_DOCKER = false;
+function useFscrypt() {
+  MOUNT = ROOT + "/run/ci-router-outer/.ci-router/cache";
+  DIRS = {"npm":"/ci/cache/npm","pnpm":"/ci/cache/pnpm","yarn":"/ci/cache/yarn","pip":"/ci/cache/pip","xdg":"/ci/cache/xdg","go-build":"/ci/cache/go-build","go-mod":"/ci/cache/go-mod","cargo-registry":"/ci/cache/cargo-registry","cargo-git":"/ci/cache/cargo-git","toolcache":"/ci/toolcache"};
+  DOCKER_DIR = ROOT + "/ci/docker";
+  PLAIN_DOCKER = true;
+}
+const MAPPER = 'ci-router-volume';
+const MAPPER_DEV = '/dev/mapper/' + MAPPER;
+const STATE_DIR = process.argv[2];
+const T0 = Date.now();
+const num = (name, dflt) => {
+  const n = Number(E[name]);
+  return Number.isFinite(n) && n > 0 ? n : dflt;
+};
+const RETRY_MS = num('CI_ROUTER_VOLUME_RETRY_MS', 1000);
+process.env.PATH = (E.PATH || '') + (E.CI_ROUTER_VOLUME_SBIN !== undefined ? E.CI_ROUTER_VOLUME_SBIN : ':/usr/local/sbin:/usr/sbin:/sbin');
+
+let deadline = T0;
+let timedOut = false;
+const left = () => deadline - Date.now();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const mkdir = (p) => fs.mkdirSync(p, { recursive: true });
+const gitEnv = Object.assign({}, process.env, { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' });
+
+function run(cmd, args, opts) {
+  const o = opts || {};
+  const budget = o.force ? o.timeout : Math.min(o.timeout, left());
+  if (!(budget > 0)) {
+    timedOut = true;
+    return { ok: false, out: '' };
+  }
+  const r = childProcess.spawnSync(cmd, args, {
+    input: o.input,
+    encoding: 'utf8',
+    timeout: budget,
+    killSignal: 'SIGKILL',
+    stdio: [o.input ? 'pipe' : 'ignore', 'pipe', 'ignore'],
+    env: o.env || process.env,
+  });
+  if (r.error && r.error.code === 'ETIMEDOUT') timedOut = true;
+  return { ok: !r.error && r.status === 0, out: r.stdout || '' };
+}
+const git = (args, opts) => run('git', args, Object.assign({ timeout: 15000, env: gitEnv }, opts || {}));
+
+function lookPath(name) {
+  const dirs = (process.env.PATH || '').split(':');
+  for (let i = 0; i < dirs.length; i++) {
+    if (!dirs[i]) continue;
+    try {
+      fs.accessSync(path.join(dirs[i], name), fs.constants.X_OK);
+      return true;
+    } catch (e) {
+      continue;
+    }
+  }
+  return false;
+}
+
+function saveState(st) {
+  const f = path.join(STATE_DIR, 'state.json');
+  fs.writeFileSync(f + '.tmp', JSON.stringify(st), { mode: 0o600 });
+  fs.renameSync(f + '.tmp', f);
+}
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'state.json'), 'utf8'));
+  } catch (e) {
+    return null;
+  }
+}
+function readBoot() {
+  const b = JSON.parse(Buffer.from(fs.readFileSync(path.join(STATE_DIR, 'boot'), 'utf8').trim(), 'base64').toString('utf8'));
+  if (!b || typeof b.api !== 'string' || typeof b.runId !== 'string' || typeof b.token !== 'string') throw new Error('boot');
+  return b;
+}
+
+async function report(boot, body) {
+  try {
+    const res = await fetch(boot.api + '/v1/runs/' + encodeURIComponent(boot.runId) + '/volume/report', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + boot.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(num('CI_ROUTER_VOLUME_REPORT_MS', 5000)),
+    });
+    await res.arrayBuffer();
+    return res.ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+function seedUrl() {
+  const server = (E.GITHUB_SERVER_URL || 'https://github.com').replace(/[/]+$/, '');
+  return E.GITHUB_REPOSITORY ? server + '/' + E.GITHUB_REPOSITORY : '';
+}
+
+// Docker 29 keeps image layers under /var/lib/containerd with its containerd image store, which is not on
+// the volume: pin the classic overlay2 store (everything under the Docker data root). Best effort.
+// Returns what to put back on a rollback ({ prev: the old text, or null when there was no file}), or
+// null when nothing was changed.
+const DAEMON_JSON = ROOT + '/etc/docker/daemon.json';
+
+function writeAtomic(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.ci-router-tmp';
+  fs.writeFileSync(tmp, text);
+  fs.renameSync(tmp, file);
+}
+
+// On a briq the driver is pinned too: overlayfs on an fscrypt directory must fail loudly (and roll back), never fall
+// back to the vfs driver unnoticed.
+function pinDockerStore() {
+  try {
+    let prev = null;
+    let cfg = {};
+    if (fs.existsSync(DAEMON_JSON)) {
+      prev = fs.readFileSync(DAEMON_JSON, 'utf8');
+      cfg = JSON.parse(prev);
+    }
+    if (typeof cfg !== 'object' || cfg === null || Array.isArray(cfg)) return null;
+    if (cfg.features !== undefined && (typeof cfg.features !== 'object' || cfg.features === null || Array.isArray(cfg.features))) return null;
+    const features = cfg.features || {};
+    const driver = PLAIN_DOCKER && cfg['storage-driver'] !== 'overlay2';
+    if (features['containerd-snapshotter'] === false && !driver) return null;
+    cfg.features = Object.assign({}, features, { 'containerd-snapshotter': false });
+    if (driver) cfg['storage-driver'] = 'overlay2';
+    writeAtomic(DAEMON_JSON, JSON.stringify(cfg) + '\n');
+    return { prev };
+  } catch (e) {
+    return null;
+  }
+}
+
+function restoreDockerStore(pinned) {
+  try {
+    if (pinned.prev === null) fs.unlinkSync(DAEMON_JSON);
+    else writeAtomic(DAEMON_JSON, pinned.prev);
+  } catch (e) {
+    return;
+  }
+}
+
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const dockerdRunning = () => run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).ok;
+// A briq's dockerd is a plain background process: stopped by signal, started again in its own session without the
+// runner's RUNNER_TRACKING_ID (the runner's orphan cleanup would kill it), and up only once the socket answers.
+function plainDockerStop() {
+  if (!dockerdRunning()) return true;
+  run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
+  const until = Date.now() + 20000;
+  while (Date.now() < until) {
+    if (!dockerdRunning()) return true;
+    pause(200);
+  }
+  return false;
+}
+function plainDockerStart() {
+  const env = Object.assign({}, process.env);
+  delete env.RUNNER_TRACKING_ID;
+  let out = 'ignore';
+  try {
+    out = fs.openSync(ROOT + '/var/log/dockerd.log', 'a');
+  } catch (e) {
+    out = 'ignore';
+  }
+  try {
+    childProcess.spawn('setsid', ['dockerd'], { detached: true, stdio: ['ignore', out, out], env: env }).unref();
+  } catch (e) {
+    return false;
+  }
+  const until = Date.now() + 20000;
+  while (Date.now() < until) {
+    if (run('docker', ['info'], { timeout: 5000, force: true }).ok) return true;
+    pause(300);
+  }
+  return false;
+}
+const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok);
+const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
+
+async function unmount(p) {
+  for (let i = 0; i < 3; i++) {
+    if (run('umount', [p], { timeout: 10000, force: true }).ok) return true;
+    if (i < 2) await sleep(RETRY_MS);
+  }
+  return false;
+}
+
+async function teardown(st, restartDocker) {
+  let fail = null;
+  const note = (reason) => {
+    if (!fail) fail = reason;
+  };
+  if (st.docker.bound && !st.docker.stopped) {
+    st.docker.stopped = true;
+    if (!dockerStop()) note('docker_failed');
+  }
+  for (let i = st.binds.length - 1; i >= 0; i--) {
+    if (await unmount(st.binds[i])) {
+      if (st.binds[i] === DOCKER_DIR) st.docker.bound = false;
+      st.binds.splice(i, 1);
+    } else {
+      note('unmount_failed');
+    }
+  }
+  if (restartDocker && st.docker.pinned) {
+    restoreDockerStore(st.docker.pinned);
+    st.docker.pinned = null;
+  }
+  if (st.docker.stopped && restartDocker && st.docker.wasActive) {
+    if (dockerStart()) st.docker.stopped = false;
+    else note('docker_failed');
+  }
+  if (st.mounted) {
+    if (await unmount(MOUNT)) st.mounted = false;
+    else note('unmount_failed');
+  }
+  if (st.mapped && !st.mounted) {
+    if (run('cryptsetup', ['close', MAPPER], { timeout: 15000, force: true }).ok) st.mapped = false;
+    else note('close_failed');
+  }
+  // Nothing reaches the disk in plaintext either way: a key the kernel cannot drop yet (files still open) is no failure.
+  if (st.fscrypt && st.binds.length === 0) {
+    run('fscryptctl', ['remove_key', st.fscrypt.keyId, FS_OUTER], { timeout: 15000, force: true });
+    st.fscrypt = null;
+  }
+  saveState(st);
+  return fail;
+}
+
+// Archive boots keep the unpacked cache as a plain directory: delete it, but only once nothing is bound from
+// it (removing a source while its bind mounts are live would empty the job's directories).
+function removePlaintext(st, ms) {
+  if (!st.archive || !st.extracted || st.binds.length > 0) return;
+  if (run('rm', ['-rf', MOUNT], { timeout: ms, force: true }).ok) {
+    st.extracted = false;
+    saveState(st);
+  }
+}
+
+function watchdog(ms) {
+  setTimeout(() => process.exit(0), ms);
+}
+process.on('unhandledRejection', () => process.exit(0));
+
+const COMPLETED_MS = num('CI_ROUTER_VOLUME_COMPLETED_MS', 75000);
+
+function updateMirror(st) {
+  const ws = E.GITHUB_WORKSPACE;
+  const url = seedUrl();
+  if (!ws || !url || !st.mirror) return false;
+  if (!fs.existsSync(path.join(ws, '.git'))) return false;
+  const safe = ['-c', 'safe.directory=*', '-C', ws];
+  const shallow = git(safe.concat(['rev-parse', '--is-shallow-repository']));
+  if (!shallow.ok || shallow.out.trim() !== 'false') return false;
+  const origin = git(safe.concat(['config', '--local', '--get', 'remote.origin.url']));
+  if (!origin.ok || origin.out.trim() !== url) return false;
+
+  const mirror = path.join(MOUNT, 'git', st.mirror);
+  mkdir(path.join(MOUNT, 'git'));
+  if (!fs.existsSync(path.join(mirror, 'HEAD')) && !git(['init', '--bare', '-q', mirror]).ok) return false;
+  const gd = ['--git-dir', mirror];
+  const fetched = git(gd.concat(['-c', 'safe.directory=*', 'fetch', '--prune', '--force', '--no-write-fetch-head', ws, '+refs/remotes/origin/*:refs/heads/*', '^refs/remotes/origin/HEAD', '+refs/tags/*:refs/tags/*']), { timeout: 30000 });
+  if (!fetched.ok) return false;
+
+  let branch = '';
+  if (E.GITHUB_REF && E.GITHUB_REF.indexOf('refs/heads/') === 0) {
+    branch = E.GITHUB_REF.slice('refs/heads/'.length);
+  } else {
+    const head = git(safe.concat(['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']));
+    if (head.ok) branch = head.out.trim().replace(/^origin[/]/, '');
+  }
+  if (branch && /^[0-9A-Za-z._/-]+$/.test(branch) && branch.indexOf('..') < 0) {
+    if (git(gd.concat(['show-ref', '--verify', '--quiet', 'refs/heads/' + branch])).ok) {
+      git(gd.concat(['symbolic-ref', 'HEAD', 'refs/heads/' + branch]));
+    }
+  }
+  git(gd.concat(['gc', '--auto', '--quiet']), { timeout: 20000 });
+  return git(gd.concat(['rev-parse', '--verify', '--quiet', 'HEAD^{commit}'])).ok;
+}
+
+// Archive boots (docs/fork-warm-start.md): a writable run is sealed after the runner exited, by the job-end script,
+// which unlocks again. Record what that needs (the claims exist only in this hook's environment) and leave the
+// mounts and Docker alone.
+async function sealLater(st) {
+  try {
+    readBoot();
+  } catch (e) {
+    await teardown(st, false);
+    return;
+  }
+  let mirrorUpdated = false;
+  try {
+    mirrorUpdated = updateMirror(st);
+  } catch (e) {
+    mirrorUpdated = false;
+  }
+  const claims = { repositoryId: Number(E.GITHUB_REPOSITORY_ID), runId: Number(E.GITHUB_RUN_ID), runAttempt: Number(E.GITHUB_RUN_ATTEMPT) };
+  if (![claims.repositoryId, claims.runId, claims.runAttempt].every((n) => Number.isInteger(n) && n > 0)) {
+    await teardown(st, false);
+    return;
+  }
+  st.seal = { claims: claims, mirrorUpdated: mirrorUpdated };
+  saveState(st);
+  fs.writeFileSync(path.join(STATE_DIR, 'seal'), '', { mode: 0o600 });
+  console.log('ci-router: volume will be sealed after the job');
+}
+
+async function main() {
+  deadline = T0 + COMPLETED_MS;
+  const st = loadState();
+  if (!st || !st.binds) return;
+  if (st.kind === 'fscrypt') useFscrypt();
+  const residual = st.mounted || st.mapped || st.binds.length > 0;
+  if (!st.ok || !st.writable) {
+    if (residual) await teardown(st, false);
+    if (st.archive) fs.rmSync(path.join(STATE_DIR, 'boot'), { force: true });
+    return;
+  }
+  if (st.archive) {
+    await sealLater(st);
+    return;
+  }
+  let boot;
+  try {
+    boot = readBoot();
+  } catch (e) {
+    await teardown(st, false);
+    return;
+  }
+  let reason = null;
+  let mirrorUpdated = false;
+  let bytesUsed = 0;
+  try {
+    mirrorUpdated = updateMirror(st);
+  } catch (e) {
+    mirrorUpdated = false;
+  }
+  if (st.docker.bound && !st.docker.stopped) {
+    st.docker.stopped = true;
+    if (!dockerStop()) reason = 'docker_failed';
+  }
+  if (!run('sync', [], { timeout: 30000 }).ok && !reason) reason = 'sync_failed';
+  if (st.kind === 'fscrypt') {
+    // The cache is a directory on a shared volume: its own size, held to the run's cap (a larger one is not published).
+    const du = run('du', ['-sb', MOUNT], { timeout: 30000 });
+    bytesUsed = du.ok ? Number(du.out.split(String.fromCharCode(9))[0]) : NaN;
+    if (!Number.isSafeInteger(bytesUsed) || bytesUsed < 0) {
+      bytesUsed = 0;
+      if (!reason) reason = 'other';
+    } else if (st.maxBytes > 0 && bytesUsed > st.maxBytes && !reason) {
+      reason = 'too_large';
+    }
+  } else {
+    try {
+      const s = fs.statfsSync(MOUNT);
+      bytesUsed = Math.max(0, Math.round((Number(s.blocks) - Number(s.bfree)) * Number(s.bsize)));
+    } catch (e) {
+      bytesUsed = 0;
+    }
+  }
+  const failed = await teardown(st, false);
+  if (!reason) reason = failed;
+  if (reason) {
+    const why = timedOut ? 'timeout' : reason;
+    console.log('ci-router: volume not sealed (' + why + ')');
+    await report(boot, { phase: 'seal_failed', reason: why, ms: Date.now() - T0 });
+    return;
+  }
+  st.ok = false;
+  saveState(st);
+  console.log('ci-router: volume sealed');
+  await report(boot, { phase: 'sealed', bytesUsed: bytesUsed, mirrorUpdated: mirrorUpdated, ms: Date.now() - T0 });
+  fs.rmSync(path.join(STATE_DIR, 'boot'), { force: true });
+}
+
+watchdog(COMPLETED_MS + 15000);
+main().then(() => process.exit(0), () => process.exit(0));
+CI_ROUTER_VOLUME_COMPLETED_EOF
+  cat > ci-router-volume-end.cjs <<'CI_ROUTER_VOLUME_END_EOF' || return 1
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const childProcess = require('child_process');
+
+const E = process.env;
+const ROOT = E.CI_ROUTER_VOLUME_ROOT || '';
+let MOUNT = ROOT + "/mnt/ci-router-volume";
+let DIRS = {"cache":"/root/.cache","npm":"/root/.npm","cargo-registry":"/root/.cargo/registry","cargo-git":"/root/.cargo/git","go-mod":"/root/go/pkg/mod","gradle-caches":"/root/.gradle/caches","m2-repository":"/root/.m2/repository"};
+let DOCKER_DIR = ROOT + "/var/lib/docker";
+const GIT_DIR = ROOT + "/opt/actions-runner/_work/_ci-router-git";
+const FS_OUTER = ROOT + "/run/ci-router-outer";
+// briq named volumes (D28): the cache is an fscrypt directory on the briq's /ci volume, bound over the briq layout's
+// directories, and Docker is a plain background dockerd (no systemd in the image).
+let PLAIN_DOCKER = false;
+function useFscrypt() {
+  MOUNT = ROOT + "/run/ci-router-outer/.ci-router/cache";
+  DIRS = {"npm":"/ci/cache/npm","pnpm":"/ci/cache/pnpm","yarn":"/ci/cache/yarn","pip":"/ci/cache/pip","xdg":"/ci/cache/xdg","go-build":"/ci/cache/go-build","go-mod":"/ci/cache/go-mod","cargo-registry":"/ci/cache/cargo-registry","cargo-git":"/ci/cache/cargo-git","toolcache":"/ci/toolcache"};
+  DOCKER_DIR = ROOT + "/ci/docker";
+  PLAIN_DOCKER = true;
+}
+const MAPPER = 'ci-router-volume';
+const MAPPER_DEV = '/dev/mapper/' + MAPPER;
+const STATE_DIR = process.argv[2];
+const T0 = Date.now();
+const num = (name, dflt) => {
+  const n = Number(E[name]);
+  return Number.isFinite(n) && n > 0 ? n : dflt;
+};
+const RETRY_MS = num('CI_ROUTER_VOLUME_RETRY_MS', 1000);
+process.env.PATH = (E.PATH || '') + (E.CI_ROUTER_VOLUME_SBIN !== undefined ? E.CI_ROUTER_VOLUME_SBIN : ':/usr/local/sbin:/usr/sbin:/sbin');
+
+let deadline = T0;
+let timedOut = false;
+const left = () => deadline - Date.now();
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const mkdir = (p) => fs.mkdirSync(p, { recursive: true });
+const gitEnv = Object.assign({}, process.env, { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' });
+
+function run(cmd, args, opts) {
+  const o = opts || {};
+  const budget = o.force ? o.timeout : Math.min(o.timeout, left());
+  if (!(budget > 0)) {
+    timedOut = true;
+    return { ok: false, out: '' };
+  }
+  const r = childProcess.spawnSync(cmd, args, {
+    input: o.input,
+    encoding: 'utf8',
+    timeout: budget,
+    killSignal: 'SIGKILL',
+    stdio: [o.input ? 'pipe' : 'ignore', 'pipe', 'ignore'],
+    env: o.env || process.env,
+  });
+  if (r.error && r.error.code === 'ETIMEDOUT') timedOut = true;
+  return { ok: !r.error && r.status === 0, out: r.stdout || '' };
+}
+const git = (args, opts) => run('git', args, Object.assign({ timeout: 15000, env: gitEnv }, opts || {}));
+
+function lookPath(name) {
+  const dirs = (process.env.PATH || '').split(':');
+  for (let i = 0; i < dirs.length; i++) {
+    if (!dirs[i]) continue;
+    try {
+      fs.accessSync(path.join(dirs[i], name), fs.constants.X_OK);
+      return true;
+    } catch (e) {
+      continue;
+    }
+  }
+  return false;
+}
+
+function saveState(st) {
+  const f = path.join(STATE_DIR, 'state.json');
+  fs.writeFileSync(f + '.tmp', JSON.stringify(st), { mode: 0o600 });
+  fs.renameSync(f + '.tmp', f);
+}
+function loadState() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'state.json'), 'utf8'));
+  } catch (e) {
+    return null;
+  }
+}
+function readBoot() {
+  const b = JSON.parse(Buffer.from(fs.readFileSync(path.join(STATE_DIR, 'boot'), 'utf8').trim(), 'base64').toString('utf8'));
+  if (!b || typeof b.api !== 'string' || typeof b.runId !== 'string' || typeof b.token !== 'string') throw new Error('boot');
+  return b;
+}
+
+async function report(boot, body) {
+  try {
+    const res = await fetch(boot.api + '/v1/runs/' + encodeURIComponent(boot.runId) + '/volume/report', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + boot.token, 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(num('CI_ROUTER_VOLUME_REPORT_MS', 5000)),
+    });
+    await res.arrayBuffer();
+    return res.ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+function seedUrl() {
+  const server = (E.GITHUB_SERVER_URL || 'https://github.com').replace(/[/]+$/, '');
+  return E.GITHUB_REPOSITORY ? server + '/' + E.GITHUB_REPOSITORY : '';
+}
+
+// Docker 29 keeps image layers under /var/lib/containerd with its containerd image store, which is not on
+// the volume: pin the classic overlay2 store (everything under the Docker data root). Best effort.
+// Returns what to put back on a rollback ({ prev: the old text, or null when there was no file}), or
+// null when nothing was changed.
+const DAEMON_JSON = ROOT + '/etc/docker/daemon.json';
+
+function writeAtomic(file, text) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = file + '.ci-router-tmp';
+  fs.writeFileSync(tmp, text);
+  fs.renameSync(tmp, file);
+}
+
+// On a briq the driver is pinned too: overlayfs on an fscrypt directory must fail loudly (and roll back), never fall
+// back to the vfs driver unnoticed.
+function pinDockerStore() {
+  try {
+    let prev = null;
+    let cfg = {};
+    if (fs.existsSync(DAEMON_JSON)) {
+      prev = fs.readFileSync(DAEMON_JSON, 'utf8');
+      cfg = JSON.parse(prev);
+    }
+    if (typeof cfg !== 'object' || cfg === null || Array.isArray(cfg)) return null;
+    if (cfg.features !== undefined && (typeof cfg.features !== 'object' || cfg.features === null || Array.isArray(cfg.features))) return null;
+    const features = cfg.features || {};
+    const driver = PLAIN_DOCKER && cfg['storage-driver'] !== 'overlay2';
+    if (features['containerd-snapshotter'] === false && !driver) return null;
+    cfg.features = Object.assign({}, features, { 'containerd-snapshotter': false });
+    if (driver) cfg['storage-driver'] = 'overlay2';
+    writeAtomic(DAEMON_JSON, JSON.stringify(cfg) + '\n');
+    return { prev };
+  } catch (e) {
+    return null;
+  }
+}
+
+function restoreDockerStore(pinned) {
+  try {
+    if (pinned.prev === null) fs.unlinkSync(DAEMON_JSON);
+    else writeAtomic(DAEMON_JSON, pinned.prev);
+  } catch (e) {
+    return;
+  }
+}
+
+const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+const dockerdRunning = () => run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).ok;
+// A briq's dockerd is a plain background process: stopped by signal, started again in its own session without the
+// runner's RUNNER_TRACKING_ID (the runner's orphan cleanup would kill it), and up only once the socket answers.
+function plainDockerStop() {
+  if (!dockerdRunning()) return true;
+  run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
+  const until = Date.now() + 20000;
+  while (Date.now() < until) {
+    if (!dockerdRunning()) return true;
+    pause(200);
+  }
+  return false;
+}
+function plainDockerStart() {
+  const env = Object.assign({}, process.env);
+  delete env.RUNNER_TRACKING_ID;
+  let out = 'ignore';
+  try {
+    out = fs.openSync(ROOT + '/var/log/dockerd.log', 'a');
+  } catch (e) {
+    out = 'ignore';
+  }
+  try {
+    childProcess.spawn('setsid', ['dockerd'], { detached: true, stdio: ['ignore', out, out], env: env }).unref();
+  } catch (e) {
+    return false;
+  }
+  const until = Date.now() + 20000;
+  while (Date.now() < until) {
+    if (run('docker', ['info'], { timeout: 5000, force: true }).ok) return true;
+    pause(300);
+  }
+  return false;
+}
+const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok);
+const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
+
+async function unmount(p) {
+  for (let i = 0; i < 3; i++) {
+    if (run('umount', [p], { timeout: 10000, force: true }).ok) return true;
+    if (i < 2) await sleep(RETRY_MS);
+  }
+  return false;
+}
+
+async function teardown(st, restartDocker) {
+  let fail = null;
+  const note = (reason) => {
+    if (!fail) fail = reason;
+  };
+  if (st.docker.bound && !st.docker.stopped) {
+    st.docker.stopped = true;
+    if (!dockerStop()) note('docker_failed');
+  }
+  for (let i = st.binds.length - 1; i >= 0; i--) {
+    if (await unmount(st.binds[i])) {
+      if (st.binds[i] === DOCKER_DIR) st.docker.bound = false;
+      st.binds.splice(i, 1);
+    } else {
+      note('unmount_failed');
+    }
+  }
+  if (restartDocker && st.docker.pinned) {
+    restoreDockerStore(st.docker.pinned);
+    st.docker.pinned = null;
+  }
+  if (st.docker.stopped && restartDocker && st.docker.wasActive) {
+    if (dockerStart()) st.docker.stopped = false;
+    else note('docker_failed');
+  }
+  if (st.mounted) {
+    if (await unmount(MOUNT)) st.mounted = false;
+    else note('unmount_failed');
+  }
+  if (st.mapped && !st.mounted) {
+    if (run('cryptsetup', ['close', MAPPER], { timeout: 15000, force: true }).ok) st.mapped = false;
+    else note('close_failed');
+  }
+  // Nothing reaches the disk in plaintext either way: a key the kernel cannot drop yet (files still open) is no failure.
+  if (st.fscrypt && st.binds.length === 0) {
+    run('fscryptctl', ['remove_key', st.fscrypt.keyId, FS_OUTER], { timeout: 15000, force: true });
+    st.fscrypt = null;
+  }
+  saveState(st);
+  return fail;
+}
+
+// Archive boots keep the unpacked cache as a plain directory: delete it, but only once nothing is bound from
+// it (removing a source while its bind mounts are live would empty the job's directories).
+function removePlaintext(st, ms) {
+  if (!st.archive || !st.extracted || st.binds.length > 0) return;
+  if (run('rm', ['-rf', MOUNT], { timeout: ms, force: true }).ok) {
+    st.extracted = false;
+    saveState(st);
+  }
+}
+
+function watchdog(ms) {
+  setTimeout(() => process.exit(0), ms);
+}
+process.on('unhandledRejection', () => process.exit(0));
+
+const UNLOCK_MS = num('CI_ROUTER_VOLUME_UNLOCK_MS', 20000);
+const HTTP_MS = num('CI_ROUTER_VOLUME_HTTP_MS', 10000);
+const ARCHIVE_MAX_BYTES = 20 * 1024 * 1024 * 1024;
+
+async function unlock(boot, claims) {
+  const url = boot.api + '/v1/runs/' + encodeURIComponent(boot.runId) + '/volume/unlock';
+  const until = Math.min(Date.now() + UNLOCK_MS, deadline);
+  for (;;) {
+    const remaining = until - Date.now();
+    if (remaining <= 0) return { reason: 'unlock_timeout' };
+    let res;
+    try {
+      res = await fetch(url, {
+        method: 'POST',
+        headers: { authorization: 'Bearer ' + boot.token, 'content-type': 'application/json' },
+        body: JSON.stringify(claims),
+        signal: AbortSignal.timeout(Math.min(remaining, HTTP_MS)),
+      });
+    } catch (e) {
+      return { reason: e && e.name === 'TimeoutError' ? 'unlock_timeout' : 'unlock_error' };
+    }
+    if (res.status === 409) {
+      try {
+        await res.arrayBuffer();
+      } catch (e) {
+        return { reason: 'unlock_error' };
+      }
+      await sleep(Math.min(RETRY_MS, Math.max(0, until - Date.now())));
+      continue;
+    }
+    if (res.status >= 400 && res.status < 500) return { reason: 'unlock_refused' };
+    if (res.status !== 200) return { reason: 'unlock_error' };
+    try {
+      const body = await res.json();
+      const key = Buffer.from(String(body.key), 'base64');
+      const ok =
+        key.length === (boot.kind === 'fscrypt' ? 64 : 32) &&
+        typeof body.fresh === 'boolean' &&
+        typeof body.writable === 'boolean' &&
+        typeof body.mirror === 'string' &&
+        /^[0-9A-Za-z_-]+[.]git$/.test(body.mirror);
+      if (!ok) return { reason: 'unlock_error' };
+      const answer = { key: key, fresh: body.fresh, writable: body.writable, mirror: body.mirror };
+      if (Number.isSafeInteger(body.maxBytes) && body.maxBytes > 0) answer.maxBytes = body.maxBytes;
+      if (boot.kind !== 'archive') return answer;
+      const a = body.archive;
+      const sized = body.fresh || (a && Number.isSafeInteger(a.bytes) && a.bytes > 0 && typeof a.sha256 === 'string' && /^[0-9a-f]{64}$/.test(a.sha256));
+      if (!a || typeof a.aad !== 'string' || a.aad.length === 0 || !sized) return { reason: 'unlock_error' };
+      const max = Number.isSafeInteger(a.maxBytes) && a.maxBytes > 0 ? a.maxBytes : ARCHIVE_MAX_BYTES;
+      answer.archive = { aad: a.aad, bytes: a.bytes, sha256: a.sha256, maxBytes: max };
+      return answer;
+    } catch (e) {
+      return { reason: 'unlock_error' };
+    }
+  }
+}
+const forkCrypto = require('crypto');
+const FORK_MAGIC = Buffer.from([0x43, 0x49, 0x52, 0x46, 0x31, 0x0a]);
+const FORK_SALT_BYTES = 16;
+const FORK_TAG_BYTES = 16;
+const FORK_CHUNK = 1048576;
+const FORK_HEAD_BYTES = FORK_MAGIC.length + FORK_SALT_BYTES;
+const FORK_INFO = 'ci-router-fork-cipher/v1';
+
+class ForkAcc {
+  constructor() {
+    this.parts = [];
+    this.len = 0;
+  }
+  push(b) {
+    if (b.length === 0) return;
+    this.parts.push(b);
+    this.len += b.length;
+  }
+  take(n) {
+    if (n === 0) return Buffer.alloc(0);
+    const first = this.parts[0];
+    this.len -= n;
+    if (first.length === n) {
+      this.parts.shift();
+      return first;
+    }
+    if (first.length > n) {
+      this.parts[0] = first.subarray(n);
+      return first.subarray(0, n);
+    }
+    const out = Buffer.allocUnsafe(n);
+    let off = 0;
+    while (off < n) {
+      const p = this.parts[0];
+      const m = Math.min(p.length, n - off);
+      p.copy(out, off, 0, m);
+      off += m;
+      if (m === p.length) this.parts.shift();
+      else this.parts[0] = p.subarray(m);
+    }
+    return out;
+  }
+}
+
+function forkSubkey(key, salt) {
+  if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error('key');
+  return Buffer.from(forkCrypto.hkdfSync('sha256', key, salt, FORK_INFO, 32));
+}
+function forkNonce(n) {
+  const b = Buffer.alloc(12);
+  b.writeUInt32BE(Math.floor(n / 4294967296), 4);
+  b.writeUInt32BE(n % 4294967296, 8);
+  return b;
+}
+function forkAad(aad, last) {
+  return Buffer.concat([Buffer.from(aad, 'utf8'), Buffer.from([0, last ? 1 : 0])]);
+}
+
+async function* forkEncrypt(key, aad, input, salt) {
+  const s = salt || forkCrypto.randomBytes(FORK_SALT_BYTES);
+  const sub = forkSubkey(key, s);
+  yield Buffer.concat([FORK_MAGIC, s]);
+  const acc = new ForkAcc();
+  let n = 0;
+  const seal = (plain, last) => {
+    const c = forkCrypto.createCipheriv('aes-256-gcm', sub, forkNonce(n++), { authTagLength: FORK_TAG_BYTES });
+    c.setAAD(forkAad(aad, last));
+    return Buffer.concat([c.update(plain), c.final(), c.getAuthTag()]);
+  };
+  for await (const piece of input) {
+    acc.push(piece);
+    while (acc.len > FORK_CHUNK) yield seal(acc.take(FORK_CHUNK), false);
+  }
+  yield seal(acc.take(acc.len), true);
+}
+
+function forkClosed(child) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (code) => {
+      if (settled) return;
+      settled = true;
+      resolve(code);
+    };
+    child.on('error', () => done(-1));
+    child.on('close', (code) => done(code === null ? -1 : code));
+    if (child.stdin) child.stdin.on('error', () => {});
+    if (child.stdout) child.stdout.on('error', () => {});
+  });
+}
+function forkWrite(stream, buf) {
+  return new Promise((resolve, reject) => {
+    if (!stream || stream.destroyed || stream.writableEnded) {
+      reject(new Error('closed'));
+      return;
+    }
+    const fail = () => reject(new Error('closed'));
+    stream.once('error', fail);
+    stream.once('close', fail);
+    stream.write(buf, (err) => {
+      stream.off('error', fail);
+      stream.off('close', fail);
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+function forkLines(buf) {
+  let n = 0;
+  for (let i = buf.indexOf(10); i !== -1; i = buf.indexOf(10, i + 1)) n++;
+  return n;
+}
+function forkKill(a, b) {
+  for (const c of [a, b]) {
+    try {
+      c.kill('SIGKILL');
+      if (c.stdin) c.stdin.destroy();
+    } catch (e) {
+      continue;
+    }
+  }
+}
+const FORK_BASE = ROOT + "/var/lib/ci-router-fork";
+const FORK_CIPHER = ROOT + "/var/lib/ci-router-fork/cache.enc";
+const FORK_OUT = ROOT + "/var/lib/ci-router-fork/out";
+const FORK_PART = 67108864;
+const FORK_MAX_ENTRIES = num('CI_ROUTER_FORK_MAX_ENTRIES', 4000000);
+
+async function forkSeal(key, aad, cap) {
+  const sink = { fd: -1, bytes: 0, hash: null, parts: [], all: forkCrypto.createHash('sha256'), total: 0 };
+  const sinkClose = () => {
+    if (sink.fd < 0) return;
+    fs.closeSync(sink.fd);
+    sink.fd = -1;
+    sink.parts.push({ bytes: sink.bytes, sha256: sink.hash.digest('hex') });
+  };
+  const sinkWrite = (buf) => {
+    let off = 0;
+    while (off < buf.length) {
+      if (sink.fd < 0) {
+        sink.fd = fs.openSync(path.join(FORK_OUT, 'part.' + String(sink.parts.length).padStart(3, '0')), 'wx', 0o600);
+        sink.bytes = 0;
+        sink.hash = forkCrypto.createHash('sha256');
+      }
+      const end = off + Math.min(buf.length - off, FORK_PART - sink.bytes);
+      const piece = buf.subarray(off, end);
+      for (let w = 0; w < piece.length; ) w += fs.writeSync(sink.fd, piece, w);
+      sink.hash.update(piece);
+      sink.all.update(piece);
+      sink.bytes += piece.length;
+      sink.total += piece.length;
+      off = end;
+      if (sink.bytes === FORK_PART) sinkClose();
+    }
+  };
+  let tarBytes = 0;
+  let capped = false;
+  let failed = false;
+  let tar;
+  let zstd;
+  try {
+    fs.rmSync(FORK_OUT, { recursive: true, force: true });
+    fs.mkdirSync(FORK_OUT, { recursive: true, mode: 0o700 });
+    fs.chmodSync(FORK_BASE, 0o700);
+    fs.chmodSync(FORK_OUT, 0o700);
+    tar = childProcess.spawn('tar', ['-c', '-v', '--numeric-owner', '--format=posix', '--xattrs', '-C', MOUNT, '-f', '-', '.'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    zstd = childProcess.spawn('zstd', ['-1', '-T0', '-q', '-c'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  } catch (e) {
+    return { reason: 'encrypt_failed' };
+  }
+  const closed = [forkClosed(tar), forkClosed(zstd)];
+  let entries = 0;
+  tar.stderr.on('error', () => {});
+  tar.stderr.on('data', (c) => {
+    entries += forkLines(c);
+    if (entries <= FORK_MAX_ENTRIES) return;
+    capped = true;
+    forkKill(tar, zstd);
+  });
+  const killer = setTimeout(() => {
+    timedOut = true;
+    forkKill(tar, zstd);
+  }, Math.max(0, left()));
+  const feed = (async () => {
+    try {
+      for await (const c of tar.stdout) {
+        tarBytes += c.length;
+        if (tarBytes > cap) {
+          capped = true;
+          throw new Error('cap');
+        }
+        await forkWrite(zstd.stdin, c);
+      }
+      zstd.stdin.end();
+    } catch (e) {
+      forkKill(tar, zstd);
+    }
+  })();
+  try {
+    for await (const enc of forkEncrypt(key, aad, zstd.stdout)) sinkWrite(enc);
+    sinkClose();
+  } catch (e) {
+    failed = true;
+    forkKill(tar, zstd);
+  }
+  await feed;
+  const codes = await Promise.all(closed);
+  clearTimeout(killer);
+  try {
+    if (sink.fd >= 0) fs.closeSync(sink.fd);
+  } catch (e) {
+    failed = true;
+  }
+  if (capped) return { reason: 'other' };
+  if (failed || codes[0] !== 0 || codes[1] !== 0) return { reason: 'encrypt_failed' };
+  return { parts: sink.parts, cipherBytes: sink.total, cipherSha256: sink.all.digest('hex'), bytesUsed: tarBytes };
+}
+
+const SEAL_MS = num('CI_ROUTER_VOLUME_SEAL_MS', 600000);
+const WAIT_MS = num('CI_ROUTER_VOLUME_TRANSFER_WAIT_MS', 300000);
+const POLL_MS = num('CI_ROUTER_VOLUME_POLL_MS', 2000);
+
+async function awaitTransfer(boot) {
+  const url = boot.api + '/v1/runs/' + encodeURIComponent(boot.runId) + '/volume/transfer';
+  const until = Date.now() + WAIT_MS;
+  for (;;) {
+    const remaining = until - Date.now();
+    if (remaining <= 0) return 'timeout';
+    try {
+      const res = await fetch(url, {
+        headers: { authorization: 'Bearer ' + boot.token },
+        signal: AbortSignal.timeout(Math.min(remaining, HTTP_MS)),
+      });
+      const body = res.status === 200 ? await res.json() : (await res.arrayBuffer(), null);
+      if (body && (body.state === 'done' || body.state === 'failed')) return body.state;
+    } catch (e) {
+      // keep polling until the wait ends
+    }
+    await sleep(Math.min(POLL_MS, Math.max(0, until - Date.now())));
+  }
+}
+
+async function main() {
+  deadline = T0 + SEAL_MS;
+  const st = loadState();
+  if (!st || !st.archive || !st.ok || !st.writable || !st.seal) return;
+  let boot;
+  try {
+    boot = readBoot();
+  } catch (e) {
+    return;
+  }
+  let reason = null;
+  let sealed = null;
+  try {
+    const un = await unlock(boot, st.seal.claims);
+    if (un.reason) {
+      reason = un.reason;
+    } else if (!un.writable || !un.archive) {
+      reason = 'other';
+    } else {
+      reason = await teardown(st, false);
+      if (!reason && !run('sync', [], { timeout: 30000 }).ok) reason = 'sync_failed';
+      if (!reason) {
+        const result = await forkSeal(un.key, un.archive.aad, un.archive.maxBytes);
+        if (result.reason) reason = result.reason;
+        else sealed = result;
+      }
+      un.key.fill(0);
+    }
+  } catch (e) {
+    reason = 'other';
+  }
+  removePlaintext(st, 60000);
+  st.ok = false;
+  saveState(st);
+  if (reason || !sealed) {
+    const why = timedOut ? 'timeout' : reason || 'other';
+    console.log('ci-router: volume not sealed (' + why + ')');
+    await report(boot, { phase: 'seal_failed', reason: why, ms: Date.now() - T0 });
+  } else {
+    console.log('ci-router: volume sealed');
+    const reported = await report(boot, {
+      phase: 'sealed',
+      bytesUsed: sealed.bytesUsed,
+      mirrorUpdated: st.seal.mirrorUpdated === true,
+      ms: Date.now() - T0,
+      parts: sealed.parts,
+      cipherBytes: sealed.cipherBytes,
+      cipherSha256: sealed.cipherSha256,
+    });
+    if (reported) console.log('ci-router: volume transfer ' + (await awaitTransfer(boot)));
+  }
+  fs.rmSync(path.join(STATE_DIR, 'boot'), { force: true });
+}
+
+watchdog(SEAL_MS + WAIT_MS + 30000);
+main().then(() => process.exit(0), () => process.exit(0));
+CI_ROUTER_VOLUME_END_EOF
+  vol_dir=$(printf '%s' "$PWD" | sed "s/'/'\\\\''/g") || return 1
+  vol_prev=$(printenv ACTIONS_RUNNER_HOOK_JOB_STARTED | sed "s/'/'\\\\''/g")
+  [ -n "$vol_dir" ] && [ -n "$vol_prev" ] || return 1
+  {
+    printf "#!/bin/sh\nD='%s'\nPREV='%s'\n" "$vol_dir" "$vol_prev"
+    cat <<'CI_ROUTER_VOLUME_START_SHIM_EOF'
+# ci-router volume job-started hook (D25, packages/runner/src/volume-steps.ts).
+set +e
+if [ -n "$PREV" ]; then
+  "$PREV"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+fi
+N="$D/externals/node24/bin/node"
+if [ -x "$N" ]; then
+  DOCKER_WAS=0
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet docker.service 2>/dev/null; then DOCKER_WAS=1; fi
+  if ! command -v systemctl >/dev/null 2>&1 && pgrep -x dockerd >/dev/null 2>&1; then DOCKER_WAS=2; fi
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 2 150 "$N" "$D/ci-router-volume-start.cjs" "$D/ci-router-volume" </dev/null
+  else
+    "$N" "$D/ci-router-volume-start.cjs" "$D/ci-router-volume" </dev/null
+  fi
+  if [ "$DOCKER_WAS" = 1 ] && ! systemctl is-active --quiet docker.service 2>/dev/null; then
+    systemctl start docker.service >/dev/null 2>&1 || true
+  fi
+  if [ "$DOCKER_WAS" = 2 ] && ! pgrep -x dockerd >/dev/null 2>&1; then
+    ( unset RUNNER_TRACKING_ID; setsid dockerd >>/var/log/dockerd.log 2>&1 </dev/null & ) || true
+  fi
+fi
+exit 0
+CI_ROUTER_VOLUME_START_SHIM_EOF
+  } > ci-router-volume-start.sh || return 1
+  {
+    printf "#!/bin/sh\nD='%s'\n" "$vol_dir"
+    cat <<'CI_ROUTER_VOLUME_COMPLETED_SHIM_EOF'
+# ci-router volume job-completed hook (D25, packages/runner/src/volume-steps.ts).
+set +e
+N="$D/externals/node24/bin/node"
+if [ -x "$N" ]; then
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 2 100 "$N" "$D/ci-router-volume-completed.cjs" "$D/ci-router-volume" </dev/null
+  else
+    "$N" "$D/ci-router-volume-completed.cjs" "$D/ci-router-volume" </dev/null
+  fi
+fi
+exit 0
+CI_ROUTER_VOLUME_COMPLETED_SHIM_EOF
+  } > ci-router-volume-completed.sh || return 1
+  chmod 0755 ci-router-volume-start.sh ci-router-volume-completed.sh || return 1
+  return 0
+}
+if [ -n "$VOLUME_BOOT" ]; then
+  if volume_prepare; then
+    export ACTIONS_RUNNER_HOOK_JOB_STARTED="$PWD/ci-router-volume-start.sh"
+    export ACTIONS_RUNNER_HOOK_JOB_COMPLETED="$PWD/ci-router-volume-completed.sh"
+  else
+    rm -rf "$VOL_DIR" ci-router-volume-start.cjs ci-router-volume-completed.cjs ci-router-volume-end.cjs ci-router-volume-start.sh ci-router-volume-completed.sh
+    echo "ci-router: volume not enabled for this job; running without it" >&2
+  fi
+fi
+
 # Host profiling (#508, #506, #637): the small-file filesystem probe and fixed CPU loop, then the boot probe
 # (fsync latency, a CPU burst with steal). They profile the provider, not the job, so they run ONLY in the
 # router's dedicated probe jobs (CIROUTER_HOST_PROBES=1, docs/probe-jobs.md), never in a customer or benchmark
@@ -1486,6 +3354,17 @@ case "$(cat "$LIMIT_FILE" 2>/dev/null)" in
   idle) PROFSTOP='"idle"' ;;
   cap) [ "$RC" -eq 124 ] && PROFSTOP='"cap"' ;;
 esac
+
+# D27 fork warm start seal (packages/runner/src/volume-steps.ts): tar | zstd | encrypt, then wait for the relay.
+VOL_N="$PWD/externals/node24/bin/node"
+if [ -e "$VOL_DIR/seal" ] && [ -x "$VOL_N" ]; then
+  if command -v timeout >/dev/null 2>&1; then
+    timeout -k 5 960 "$VOL_N" "$PWD/ci-router-volume-end.cjs" "$VOL_DIR" </dev/null || true
+  else
+    "$VOL_N" "$PWD/ci-router-volume-end.cjs" "$VOL_DIR" </dev/null || true
+  fi
+fi
+unset VOL_N
 : > "$PROFILE_DIR/stop"
 kill "$LIMITS" 2>/dev/null || true
 kill "$SAMPLER" "$MARKER" 2>/dev/null || true

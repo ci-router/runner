@@ -18,7 +18,7 @@ ENV ImageOS=ubuntu24 RUNNER_TOOL_CACHE=/opt/hostedtoolcache AGENT_TOOLSDIRECTORY
 COPY --chmod=0755 bake.sh /tmp/bake.sh
 RUN apt-get update -qq \
   && apt-get install -y -qq --no-install-recommends \
-       git gzip jq openssh-client python3 sudo tar unzip zip \
+       e2fsprogs fscryptctl git gzip jq openssh-client python3 sudo tar unzip zip \
        >/dev/null \
   && /tmp/bake.sh \
   && rm -f /tmp/bake.sh \

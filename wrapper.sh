@@ -690,24 +690,25 @@ profile_cpu_pct() {
     }
     exit
   }' "$PROCFS/stat" 2>/dev/null)
-  [ -n "$current" ] || { echo "null null"; return; }
+  [ -n "$current" ] || { echo "null null null"; return; }
   previous=$(cat "$PROFILE_DIR/previous-cpu" 2>/dev/null)
-  # "BUSY IOWAIT" in percent of the interval's CPU time (#508): iowait is the share the CPUs sat idle
-  # with a request outstanding. Both null when the interval cannot be measured, never 0.
+  # "BUSY IOWAIT STEAL" in percent of the interval's CPU time (#508; steal is the 8th jiffy column). All null when the interval cannot be measured, never 0.
   awk -v c="$current" -v p="$previous" 'BEGIN {
     nc = split(c, cv, " "); np = split(p, pv, " ")
-    if (nc != 8 || np != 8) { print "null null"; exit }
+    if (nc != 8 || np != 8) { print "null null null"; exit }
     total = 0
     for (i = 1; i <= 8; i++) {
-      if (cv[i] !~ /^[0-9]+$/ || pv[i] !~ /^[0-9]+$/ || cv[i] + 0 < pv[i] + 0) { print "null null"; exit }
+      if (cv[i] !~ /^[0-9]+$/ || pv[i] !~ /^[0-9]+$/ || cv[i] + 0 < pv[i] + 0) { print "null null null"; exit }
       d[i] = cv[i] - pv[i]; total += d[i]
     }
-    if (total <= 0) { print "null null"; exit }
+    if (total <= 0) { print "null null null"; exit }
     v = 100 * (total - d[4] - d[5]) / total
     if (v < 0) v = 0; if (v > 100) v = 100
     w = 100 * d[5] / total
     if (w < 0) w = 0; if (w > 100) w = 100
-    printf "%.1f %.1f", v, w
+    st = 100 * d[8] / total
+    if (st < 0) st = 0; if (st > 100) st = 100
+    printf "%.1f %.1f %.1f", v, w, st
   }'
   # Even a counter reset advances the baseline: the next point is a delta from this whole-lifetime
   # observation, never from the job-only file used for the final telemetry.
@@ -742,6 +743,17 @@ profile_offset_ms() {
     if (last ~ /^[0-9]+$/ && offset <= last) offset = last + 1
     printf "%d", offset
   }'
+}
+# Mean "cpu MHz" of /proc/cpuinfo, in whole MHz; "null" when there is none (arm64, many VMs), never 0.
+profile_cpu_mhz() {
+  value=$(awk -F: '
+    $1 ~ /^cpu MHz[[:space:]]*$/ && $2 ~ /^[[:space:]]*[0-9]+([.][0-9]+)?[[:space:]]*$/ {
+      v = $2 + 0
+      if (v > 0 && v <= 100000) { sum += v; n++ }
+    }
+    END { if (n > 0) printf "%.0f", sum / n }' "$PROCFS/cpuinfo" 2>/dev/null)
+  [ -n "$value" ] || value=null
+  printf '%s' "$value"
 }
 # Network (#345): cumulative bytes received and transmitted since boot, "RX TX", over the interfaces
 # that can leave the host (fields 2 and 10 of /proc/net/dev; loopback and container-internal bridges
@@ -795,9 +807,10 @@ sample_profile() {
 ' "$offset" > "$PROFILE_DIR/last-offset"
   name=$(printf 'sample.%010d' "$sequence")
   cpuio=$(profile_cpu_pct)
-  # One line per sample: OFFSET CPU MEM ACTIVE RX TX IOWAIT RO WO RS WS MS PHASE
-  printf '%s %s %s %s %s %s %s %s
-' "$offset" "${cpuio% *}" "$(profile_mem_pct)" "$1" "$(net_bytes)" "${cpuio#* }" "$(disk_counters)" "$(profile_phase "$1")" > "$PROFILE_DIR/$name.tmp.$$"
+  iowait=${cpuio#* }; steal=${iowait#* }; iowait=${iowait%% *}
+  # One line per sample: OFFSET CPU MEM ACTIVE RX TX IOWAIT RO WO RS WS MS STEAL MHZ PHASE
+  printf '%s %s %s %s %s %s %s %s %s %s
+' "$offset" "${cpuio%% *}" "$(profile_mem_pct)" "$1" "$(net_bytes)" "$iowait" "$(disk_counters)" "$steal" "$(profile_cpu_mhz)" "$(profile_phase "$1")" > "$PROFILE_DIR/$name.tmp.$$"
   mv "$PROFILE_DIR/$name.tmp.$$" "$PROFILE_DIR/$name"
   # Counted only once the sample exists: a sampler killed mid-sample leaves the counter where it was, so
   # "taken" never exceeds what was written (the final sample then reuses that number).
@@ -871,8 +884,8 @@ post_profiles() (
     printf '{"kind":"samples","samples":['
     separator=
     while IFS= read -r file; do
-      IFS=' ' read -r offset cpu memory active netrx nettx iowait dro dwo drs dws dms phase < "$file"
-      printf '%s{"offsetMs":%s,"cpuPct":%s,"memPct":%s,"jobActive":%s,"netRxBytes":%s,"netTxBytes":%s,"ioWaitPct":%s,"diskReadOps":%s,"diskWriteOps":%s,"diskReadSectors":%s,"diskWriteSectors":%s,"diskBusyMs":%s%s}' "$separator" "$offset" "$cpu" "$memory" "$active" "${netrx:-null}" "${nettx:-null}" "${iowait:-null}" "${dro:-null}" "${dwo:-null}" "${drs:-null}" "${dws:-null}" "${dms:-null}" "$(phase_field "$phase")"
+      IFS=' ' read -r offset cpu memory active netrx nettx iowait dro dwo drs dws dms steal mhz phase < "$file"
+      printf '%s{"offsetMs":%s,"cpuPct":%s,"memPct":%s,"jobActive":%s,"netRxBytes":%s,"netTxBytes":%s,"ioWaitPct":%s,"diskReadOps":%s,"diskWriteOps":%s,"diskReadSectors":%s,"diskWriteSectors":%s,"diskBusyMs":%s,"stealPct":%s,"cpuMhz":%s%s}' "$separator" "$offset" "$cpu" "$memory" "$active" "${netrx:-null}" "${nettx:-null}" "${iowait:-null}" "${dro:-null}" "${dwo:-null}" "${drs:-null}" "${dws:-null}" "${dms:-null}" "${steal:-null}" "${mhz:-null}" "$(phase_field "$phase")"
       separator=,
     done < "$manifest"
     printf ']'

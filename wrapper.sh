@@ -1600,7 +1600,7 @@ const FORK_PART = 67108864;
 const FORK_MAX_ENTRIES = num('CI_ROUTER_FORK_MAX_ENTRIES', 4000000);
 
 async function forkUnpack(key, archive) {
-  const { Transform, pipeline } = require('stream');
+  const { pipeline } = require('stream/promises');
   let size;
   try {
     size = fs.statSync(FORK_CIPHER).size;
@@ -1619,22 +1619,7 @@ async function forkUnpack(key, archive) {
   const zstd = childProcess.spawn('zstd', ['-d', '-q', '-c'], { stdio: ['pipe', 'pipe', 'ignore'] });
   const closed = [forkClosed(tar), forkClosed(zstd)];
   let over = false;
-  let plainBytes = 0;
   let entries = 0;
-  const meter = new Transform({
-    transform(chunk, enc, cb) {
-      plainBytes += chunk.length;
-      if (plainBytes > archive.maxBytes) {
-        cb(new Error('cap'));
-        return;
-      }
-      cb(null, chunk);
-    },
-  });
-  meter.on('error', () => {
-    over = true;
-    forkKill(tar, zstd);
-  });
   tar.stdout.on('data', (c) => {
     entries += forkLines(c);
     if (entries > FORK_MAX_ENTRIES) {
@@ -1642,8 +1627,25 @@ async function forkUnpack(key, archive) {
       forkKill(tar, zstd);
     }
   });
-  // pipeline, not pipe: a tar stdin that closes early must destroy zstd.stdout too, or its unread output keeps zstd from ever closing.
-  if (zstd.stdout && tar.stdin) pipeline(zstd.stdout, meter, tar.stdin, () => {});
+  const extracted = pipeline(zstd.stdout, async (source) => {
+    let plainBytes = 0;
+    let tarFinished = false;
+    for await (const chunk of source) {
+      plainBytes += chunk.length;
+      if (plainBytes > archive.maxBytes) throw new Error('cap');
+      if (tarFinished) continue;
+      try {
+        await forkWrite(tar.stdin, chunk);
+      } catch (e) {
+        if (await closed[0] !== 0) throw e;
+        tarFinished = true;
+      }
+    }
+    if (!tarFinished && !tar.stdin.destroyed) tar.stdin.end();
+  }).then(() => true, () => {
+    forkKill(tar, zstd);
+    return false;
+  });
   // A tar that dies mid-stream stops reading: zstd would block on a full pipe and we on zstd.
   closed[0].then((code) => {
     if (code !== 0) forkKill(tar, zstd);
@@ -1660,9 +1662,9 @@ async function forkUnpack(key, archive) {
     ok = false;
     forkKill(tar, zstd);
   }
-  const codes = await Promise.all(closed);
+  const [codes, complete] = await Promise.all([Promise.all(closed), extracted]);
   clearTimeout(killer);
-  return ok && !over && codes[0] === 0 && codes[1] === 0 ? null : 'extract_failed';
+  return ok && complete && !over && codes[0] === 0 && codes[1] === 0 ? null : 'extract_failed';
 }
 
 const START_MS = num('CI_ROUTER_VOLUME_START_MS', 45000);

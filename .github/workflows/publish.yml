@@ -7,14 +7,6 @@ on:
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
-    inputs:
-      munito_diagnostic:
-        type: choice
-        options: ["", old-gh, old-cli, old-full, failed-flat, full-lean]
-        default: ""
-      expected_head:
-        type: string
-        required: false
 permissions:
   contents: read
   packages: write
@@ -29,7 +21,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Build and push
-        if: inputs.munito_diagnostic == ''
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ghcr.io/ci-router/runner
@@ -85,43 +76,3 @@ jobs:
             echo "- content tag: \`$ref\`"
             echo "- pin (CI_ROUTER_BRIQ_IMAGE): \`$pin\`"
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Build and publish one Munito diagnostic
-        if: github.event_name == 'workflow_dispatch' && inputs.munito_diagnostic != ''
-        env:
-          VARIANT: ${{ inputs.munito_diagnostic }}
-          EXPECTED_HEAD: ${{ inputs.expected_head }}
-          GH_TOKEN: ${{ github.token }}
-          IMAGE: ghcr.io/ci-router/runner
-        run: |
-          set -euo pipefail
-          [[ "$GITHUB_SHA" == "$EXPECTED_HEAD" && "$GITHUB_RUN_ATTEMPT" == 1 ]]
-          case "$VARIANT" in old-gh|old-cli|old-full|failed-flat|full-lean) ;; *) exit 1 ;; esac
-          image="$IMAGE:munito-diag-$GITHUB_RUN_ID-$VARIANT"
-          docker build --platform linux/amd64 --target "$VARIANT" -t "$image" -f munito-diagnostics.Dockerfile .
-          docker run --network none --rm --entrypoint /bin/bash "$image" -ec '
-            gh --version
-            /opt/actions-runner/bin/Runner.Listener --version
-            getent hosts app.localhost
-          '
-          case "$VARIANT" in
-            old-cli|old-full|full-lean)
-              docker run --network none --rm --entrypoint /bin/bash "$image" -ec '
-                git lfs version
-                jq --version
-                zstd --version
-                yq --version
-                aws --version 2>&1 | grep -E "^aws-cli/2\.43\.2 "
-              '
-              ;;
-          esac
-          docker image inspect "$image" --format 'Image={{.Id}} bytes={{.Size}} layers={{len .RootFS.Layers}}'
-          export DOCKER_CONFIG
-          DOCKER_CONFIG=$(mktemp -d "$RUNNER_TEMP/munito-ghcr.XXXXXX")
-          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
-          printenv GH_TOKEN | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin >/dev/null
-          docker push "$image"
-          docker logout ghcr.io >/dev/null
-          digest="$(timeout 45s docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')"
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          test "$(timeout 45s docker buildx imagetools inspect "$IMAGE@$digest" --format '{{.Manifest.Digest}}')" = "$digest"
-          printf 'Munito candidate: %s@%s\n' "$IMAGE" "$digest" | tee -a "$GITHUB_STEP_SUMMARY"

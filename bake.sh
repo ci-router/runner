@@ -42,6 +42,13 @@ tar -xOzf "$YQ_DIR/yq.tar.gz" ./yq_linux_amd64 > "$YQ_DIR/yq"
 install -m 0755 "$YQ_DIR/yq" /usr/local/bin/yq
 rm -rf "$YQ_DIR"
 yq --version >/dev/null
+BUILDX_DIR=$(mktemp -d)
+curl -fsSL --max-time 120 -o "$BUILDX_DIR/docker-buildx" https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-amd64
+echo "903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4  $BUILDX_DIR/docker-buildx" | sha256sum -c -
+install -D -m 0755 "$BUILDX_DIR/docker-buildx" /usr/local/lib/docker/cli-plugins/docker-buildx
+rm -rf "$BUILDX_DIR"
+/usr/local/lib/docker/cli-plugins/docker-buildx version | grep -F ' v0.39.1 ' >/dev/null
+if command -v docker >/dev/null 2>&1; then docker buildx version | grep -F ' v0.39.1 ' >/dev/null; fi
 AWS_CLI_DIR=$(mktemp -d)
 curl -fsSL --max-time 120 -o "$AWS_CLI_DIR/awscliv2.zip" https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.43.2.zip
 echo "2202f3325020120d15bb607616addab35844abc415ed948a325aa8d6b634b705  $AWS_CLI_DIR/awscliv2.zip" | sha256sum -c -

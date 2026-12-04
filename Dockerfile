@@ -14,7 +14,8 @@ ENV ImageOS=ubuntu24 RUNNER_TOOL_CACHE=/opt/hostedtoolcache AGENT_TOOLSDIRECTORY
 # dependencies, Node 22, Rust and build-essential, the /opt/ci-router/baked marker. The extra tools
 # below go in the same layer and the bake removes the apt lists at its end, so no layer keeps them.
 # The same script bakes the VM images of the other providers. The pinned version and sha256 are in it.
-# No Docker in the image: a Docker job installs and starts it at boot (BAKED_DOCKER_START, docs/prebaked-images.md).
+# The image bakes Buildx, not the Docker daemon: a Docker job installs and starts the daemon at boot
+# (BAKED_DOCKER_START, docs/prebaked-images.md).
 # fscryptctl (briq named volumes, D28, docs/briq-volumes.md) is not packaged on Ubuntu 24.04: it is built here from
 # its pinned release tarball with the bake's build-essential.
 COPY --chmod=0755 bake.sh /tmp/bake.sh

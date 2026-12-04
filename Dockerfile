@@ -25,6 +25,15 @@ RUN apt-get update -qq \
        >/dev/null \
   && /tmp/bake.sh \
   && rm -f /tmp/bake.sh \
+  && gh_dist=gh_2.106.1_linux_amd64 \
+  && curl -qfsSL --proto '=https' --proto-redir '=https' --max-time 120 \
+       -o /tmp/gh.tar.gz "https://github.com/cli/cli/releases/download/v2.106.1/$gh_dist.tar.gz" \
+  && echo "1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d  /tmp/gh.tar.gz" | sha256sum -c - \
+  && tar -xOzf /tmp/gh.tar.gz "$gh_dist/bin/gh" > /usr/local/bin/gh \
+  && chmod 0755 /usr/local/bin/gh \
+  && rm -f /tmp/gh.tar.gz \
+  && test "$(command -v gh)" = /usr/local/bin/gh \
+  && gh --version | grep -q '^gh version 2\.106\.1 ' \
   && curl -fsSL -o /tmp/fscryptctl.tar.gz https://github.com/google/fscryptctl/archive/refs/tags/v1.3.0.tar.gz \
   && echo "d9e2497866da4d0d8eb2dc126a9c18261b6de5aeb73dbccd18d51a6a6fd89b7b  /tmp/fscryptctl.tar.gz" | sha256sum -c - \
   && tar xzf /tmp/fscryptctl.tar.gz -C /tmp \

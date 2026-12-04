@@ -34,7 +34,7 @@ if [ -r /etc/os-release ]; then
       ) ;;
   esac
 fi
-apt_install --no-install-recommends curl ca-certificates xz-utils build-essential gh git-lfs jq unzip zip zstd "${PLAYWRIGHT_CHROMIUM_PACKAGES[@]}" chrony
+apt_install --no-install-recommends curl ca-certificates xz-utils build-essential gh git-lfs jq unzip zip zstd groff-base less "${PLAYWRIGHT_CHROMIUM_PACKAGES[@]}" chrony
 YQ_DIR=$(mktemp -d)
 curl -fsSL --max-time 60 -o "$YQ_DIR/yq.tar.gz" https://github.com/mikefarah/yq/releases/download/v4.54.3/yq_linux_amd64.tar.gz
 echo "09a25baa0e136b8633949e03117fc82cb9e50d10910f988ef17a1305539ebce4  $YQ_DIR/yq.tar.gz" | sha256sum -c -
@@ -42,6 +42,13 @@ tar -xOzf "$YQ_DIR/yq.tar.gz" ./yq_linux_amd64 > "$YQ_DIR/yq"
 install -m 0755 "$YQ_DIR/yq" /usr/local/bin/yq
 rm -rf "$YQ_DIR"
 yq --version >/dev/null
+AWS_CLI_DIR=$(mktemp -d)
+curl -fsSL --max-time 120 -o "$AWS_CLI_DIR/awscliv2.zip" https://awscli.amazonaws.com/awscli-exe-linux-x86_64-2.43.2.zip
+echo "2202f3325020120d15bb607616addab35844abc415ed948a325aa8d6b634b705  $AWS_CLI_DIR/awscliv2.zip" | sha256sum -c -
+unzip -q "$AWS_CLI_DIR/awscliv2.zip" -d "$AWS_CLI_DIR"
+"$AWS_CLI_DIR/aws/install" --install-dir /usr/local/aws-cli --bin-dir /usr/local/bin --update >/dev/null
+rm -rf "$AWS_CLI_DIR"
+aws --version 2>&1 | grep -F 'aws-cli/2.43.2 ' >/dev/null
 # Node 22.23.5 from nodejs.org, pinned with its published sha256.
 NODE_DIR=$(mktemp -d)
 curl -fsSL -o "$NODE_DIR/node-v22.23.5-linux-x64.tar.xz" https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.xz

@@ -21,7 +21,27 @@ quiet() {
 }
 apt_install() { quiet apt-get install -y -qq "$@"; }
 apt-get update -qq
-apt_install --no-install-recommends curl ca-certificates xz-utils build-essential chrony
+PLAYWRIGHT_CHROMIUM_PACKAGES=()
+if [ -r /etc/os-release ]; then
+  case "$(. /etc/os-release; printf '%s:%s' "${ID:-}" "${VERSION_ID:-}")" in
+    ubuntu:24.04|ubuntu:26.04)
+      PLAYWRIGHT_CHROMIUM_PACKAGES=(
+        libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libatspi2.0-0t64 libcairo2 libcups2t64
+        libdbus-1-3 libdrm2 libgbm1 libglib2.0-0t64 libnspr4 libnss3 libpango-1.0-0 libx11-6
+        libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2
+        xvfb fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-cyrillic xfonts-scalable
+        fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf
+      ) ;;
+  esac
+fi
+apt_install --no-install-recommends curl ca-certificates xz-utils build-essential gh git-lfs jq unzip zip zstd "${PLAYWRIGHT_CHROMIUM_PACKAGES[@]}" chrony
+YQ_DIR=$(mktemp -d)
+curl -fsSL --max-time 60 -o "$YQ_DIR/yq.tar.gz" https://github.com/mikefarah/yq/releases/download/v4.54.3/yq_linux_amd64.tar.gz
+echo "09a25baa0e136b8633949e03117fc82cb9e50d10910f988ef17a1305539ebce4  $YQ_DIR/yq.tar.gz" | sha256sum -c -
+tar -xOzf "$YQ_DIR/yq.tar.gz" ./yq_linux_amd64 > "$YQ_DIR/yq"
+install -m 0755 "$YQ_DIR/yq" /usr/local/bin/yq
+rm -rf "$YQ_DIR"
+yq --version >/dev/null
 # Node 22.23.5 from nodejs.org, pinned with its published sha256.
 NODE_DIR=$(mktemp -d)
 curl -fsSL -o "$NODE_DIR/node-v22.23.5-linux-x64.tar.xz" https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.xz
@@ -210,6 +230,7 @@ if ! ldconfig -p | grep 'libicuuc\.so\.[0-9]' >/dev/null; then
 fi
 # ICU is required here even if the environment asks for invariant globalization.
 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=0 ./bin/Runner.Listener --version >/dev/null
+gh --version >/dev/null
 # Keep Alpine Node runtimes for JavaScript actions in Alpine job containers; drop only package lists.
 rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 # Last: the marker says the steps above all finished.

@@ -2,17 +2,20 @@ name: publish
 on:
   push:
     branches: [main]
-  # Weekly rebuild (docs/prebaked-images.md): the pinned runner stays well inside GitHub's ~30 day
-  # window, and Node 22.x, Rust stable and the OS packages are refreshed. Each build gets its own
-  # dated tag and prints its digest; a briq that pins a digest keeps its image until the pin moves.
+  # Weekly base and distro package refresh for dated/latest aliases (docs/prebaked-images.md).
+  # Runner and toolchain pins stay at the reviewed recipe; an existing content tag never moves.
   schedule:
     - cron: "17 4 * * 1"
   workflow_dispatch:
 permissions:
   contents: read
   packages: write
+concurrency:
+  group: runner-image-publication
+  cancel-in-progress: false
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     # GitHub-hosted: free on this public repo, and this org has no other runners.
     runs-on: ubuntu-latest
     steps:
@@ -22,22 +25,54 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ghcr.io/ci-router/runner
         run: |
+          set -euo pipefail
           . ./build.env
-          # A tag that names one build and never moves (the run number is unique in this repo).
-          dated="$(date -u +%Y-%m-%d)-${GITHUB_RUN_NUMBER}"
+          [[ "$tag" =~ ^[a-f0-9]{16}$ ]] || { echo "::error::invalid content tag"; exit 1; }
+          dated="$(date -u +%Y-%m-%d)-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
           # The weekly rebuild exists to go stale-proof: say so when the pinned runner is not the latest.
           latest="$(gh api repos/actions/runner/releases/latest --jq '.tag_name | ltrimstr("v")' 2>/dev/null || true)"
           if [ -n "$latest" ] && [ "$latest" != "$version" ]; then
-            echo "::warning::actions/runner $latest is out, this image has $version: bump ACTIONS_RUNNER_VERSION in ci-router"
+            echo "::warning::actions/runner $latest is out, this image has $version: review the runner parity manifest in ci-router"
           fi
           printenv GH_TOKEN | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker build --pull -t "$IMAGE:$tag" -t "$IMAGE:$dated" -t "$IMAGE:latest" .
-          for t in "$tag" "$dated" latest; do docker push "$IMAGE:$t"; done
-          digest="$(docker inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$dated")"
-          echo "dated: $IMAGE:$dated"
-          echo "pin: $digest"
+          ref="$IMAGE:$tag"
+          error="$(mktemp "$RUNNER_TEMP/runner-content-tag.XXXXXX")"
+          trap 'rm -f "$error"' EXIT
+          inspect() {
+            timeout 45s docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'
+          }
+          missing=false
+          if digest="$(inspect "$ref" 2>"$error")"; then
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::invalid digest for $ref"; exit 1; }
+          elif grep -Fxq -e "ERROR: $ref: not found" -e "$ref: not found" \
+               -e "no such manifest: $ref" -e "ERROR: $ref: manifest unknown" \
+               -e "ERROR: $ref: manifest unknown: manifest unknown" "$error"; then
+            missing=true
+          else
+            echo "::error::could not verify whether $ref exists"
+            exit 1
+          fi
+          if [ "$missing" = true ] || [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            docker build --pull --label "com.ci-router.runner.content-tag=$tag" -t "$IMAGE:$dated" -t "$IMAGE:latest" .
+            docker push "$IMAGE:$dated"
+            docker push "$IMAGE:latest"
+            dated_digest="$(inspect "$IMAGE:$dated")"
+            [[ "$dated_digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::invalid dated image digest"; exit 1; }
+            echo "dated: $IMAGE:$dated ($IMAGE@$dated_digest)"
+            if [ "$missing" = true ]; then
+              docker tag "$IMAGE:$dated" "$ref"
+              docker push "$ref"
+              digest="$(inspect "$ref")"
+              [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::invalid digest for $ref"; exit 1; }
+            fi
+          fi
+          pin="$IMAGE@$digest"
+          echo "pin: $pin"
           {
             echo "### Runner image"
-            echo "- dated tag: \`$IMAGE:$dated\`"
-            echo "- pin (CI_ROUTER_BRIQ_IMAGE): \`$digest\`"
+            if [ "$missing" = true ] || [ "$GITHUB_EVENT_NAME" = schedule ]; then
+              echo "- dated rebuild: \`$IMAGE:$dated\` (\`$IMAGE@$dated_digest\`)"
+            fi
+            echo "- content tag: \`$ref\`"
+            echo "- pin (CI_ROUTER_BRIQ_IMAGE): \`$pin\`"
           } >> "$GITHUB_STEP_SUMMARY"

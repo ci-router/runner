@@ -34,7 +34,8 @@ if [ -r /etc/os-release ]; then
       ) ;;
   esac
 fi
-apt_install --no-install-recommends curl ca-certificates xz-utils build-essential gh git-lfs jq unzip zip zstd groff-base less "${PLAYWRIGHT_CHROMIUM_PACKAGES[@]}" chrony
+apt_install --no-install-recommends curl ca-certificates xz-utils build-essential gh git-lfs jq unzip zip zstd groff-base less python3-cryptography "${PLAYWRIGHT_CHROMIUM_PACKAGES[@]}" chrony
+/usr/bin/python3 -BI -c 'from cryptography import x509'
 YQ_DIR=$(mktemp -d)
 curl -fsSL --max-time 60 -o "$YQ_DIR/yq.tar.gz" https://github.com/mikefarah/yq/releases/download/v4.54.3/yq_linux_amd64.tar.gz
 echo "09a25baa0e136b8633949e03117fc82cb9e50d10910f988ef17a1305539ebce4  $YQ_DIR/yq.tar.gz" | sha256sum -c -

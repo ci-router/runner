@@ -9,7 +9,8 @@ ENV RUNNER_ALLOW_RUNASROOT=1
 # GitHub-hosted parity (D20, docs/runners.md): actions/setup-* read the tool cache and the image from
 # these. Same values as the bootstrap of the other providers (renderBootstrapCommand).
 ENV ImageOS=ubuntu24 RUNNER_TOOL_CACHE=/opt/hostedtoolcache AGENT_TOOLSDIRECTORY=/opt/hostedtoolcache
-# The shared bake (renderBakeScript({ target: 'container' }) in packages/runner, docs/prebaked-images.md)
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
+# The shared container bake (packages/runner, docs/prebaked-images.md)
 # is the only install step for what the runner and the jobs need: the pinned runner with its
 # dependencies, Node 22, Rust and build-essential, the /opt/ci-router/baked marker. The extra tools
 # below go in the same layer and the bake removes the apt lists at its end, so no layer keeps them.

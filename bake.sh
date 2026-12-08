@@ -34,7 +34,9 @@ if [ -r /etc/os-release ]; then
       ) ;;
   esac
 fi
-apt_install --no-install-recommends curl ca-certificates xz-utils build-essential gh git-lfs jq unzip zip zstd groff-base less python3-cryptography python3-yaml "${PLAYWRIGHT_CHROMIUM_PACKAGES[@]}" chrony
+apt_install --no-install-recommends curl ca-certificates xz-utils build-essential gh git-lfs jq unzip zip zstd groff-base less python3-cryptography python3-yaml bind9-dnsutils "${PLAYWRIGHT_CHROMIUM_PACKAGES[@]}" chrony
+test "$(command -v dig)" = /usr/bin/dig
+dig -v >/dev/null 2>&1
 /usr/bin/python3 -BI -c 'import yaml; from cryptography import x509'
 YQ_DIR=$(mktemp -d)
 curl -fsSL --max-time 60 -o "$YQ_DIR/yq.tar.gz" https://github.com/mikefarah/yq/releases/download/v4.54.3/yq_linux_amd64.tar.gz

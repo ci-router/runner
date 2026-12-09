@@ -1706,6 +1706,15 @@ function homeDirs(home) {
   }
   return out;
 }
+// Cargo keeps its registry and git caches under CARGO_HOME, which defaults to the home. A prebaked image whose runner
+// starts in a login shell (Munito runs its commands under bash -lc) gets CARGO_HOME=/opt/cargo from the bake's
+// profile.d file. The hook inherits the runner's environment (sudo -E for a non-root runner), so it binds the same data
+// directories where this runner's cargo writes.
+function cargoHomeDirs(dirs) {
+  const home = E.CARGO_HOME;
+  if (!home || !path.isAbsolute(home) || path.normalize(home) !== home || home === '/') return dirs;
+  return Object.assign({}, dirs, { 'cargo-registry': home + '/registry', 'cargo-git': home + '/git' });
+}
 // The git mirror stays root's, but the runner user's git reads it through the seeded workspace's alternates: every
 // entry readable, every directory traversable, nothing writable but by root, whatever umask made it. Links are left.
 function shareTree(p) {
@@ -1974,6 +1983,7 @@ async function main() {
     else if (![claims.repositoryId, claims.runId, claims.runAttempt].every((n) => Number.isInteger(n) && n > 0)) reason = 'unlock_error';
     else {
       if (OWNER) DIRS = homeDirs(OWNER.home);
+      if (boot.kind !== 'fscrypt') DIRS = cargoHomeDirs(DIRS);
       reason = await mountAll(boot, st, claims);
     }
   } catch (e) {

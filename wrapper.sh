@@ -1670,6 +1670,61 @@ async function forkUnpack(key, archive) {
 const START_MS = num('CI_ROUTER_VOLUME_START_MS', 45000);
 const ARCHIVE_START_MS = num('CI_ROUTER_VOLUME_START_MS', 105000);
 
+// A non-root runner (CI_ROUTER_VOLUME_USER, set by the wrapper's sudo): the cache goes into that user's home and what
+// the hook makes or unpacks there is that user's. Null = the job runs as root, as before.
+let OWNER = null;
+function lookupOwner(name) {
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/.test(name)) return null;
+  let text;
+  try {
+    text = fs.readFileSync(ROOT + '/etc/passwd', 'utf8');
+  } catch (e) {
+    return null;
+  }
+  const lines = text.split(String.fromCharCode(10));
+  for (let i = 0; i < lines.length; i++) {
+    const f = lines[i].split(':');
+    if (f.length < 7 || f[0] !== name) continue;
+    const uid = Number(f[2]);
+    const gid = Number(f[3]);
+    const home = f[5];
+    if (!Number.isInteger(uid) || uid <= 0 || !Number.isInteger(gid) || gid < 0) return null;
+    if (!/^[/][A-Za-z0-9._/-]+$/.test(home) || home.split('/').indexOf('..') >= 0) return null;
+    try {
+      if (!fs.statSync(ROOT + home).isDirectory()) return null;
+    } catch (e) {
+      return null;
+    }
+    return { ids: uid + ':' + gid, home: home.replace(/[/]+$/, '') };
+  }
+  return null;
+}
+function homeDirs(home) {
+  const out = {};
+  for (const name of Object.keys(DIRS)) {
+    out[name] = DIRS[name].indexOf('/root/') === 0 ? home + DIRS[name].slice('/root'.length) : DIRS[name];
+  }
+  return out;
+}
+// The git mirror stays root's, but the runner user's git reads it through the seeded workspace's alternates: every
+// entry readable, every directory traversable, nothing writable but by root, whatever umask made it. Links are left.
+function shareTree(p) {
+  const st = fs.lstatSync(p);
+  if (st.isSymbolicLink()) return;
+  const mode = st.mode & 0o7777;
+  let next = (mode | 0o444) & ~0o022;
+  if (st.isDirectory()) next |= 0o111;
+  if (next !== mode) fs.chmodSync(p, next);
+  if (st.isDirectory()) {
+    const names = fs.readdirSync(p);
+    for (let i = 0; i < names.length; i++) shareTree(path.join(p, names[i]));
+  }
+}
+// chown -h: a link in the cache is never followed out of it.
+function own(p) {
+  return !OWNER || run('chown', ['-hR', OWNER.ids, p], { timeout: 120000 }).ok;
+}
+
 function rootDisk() {
   if (E.CI_ROUTER_VOLUME_ROOT_DISK) return E.CI_ROUTER_VOLUME_ROOT_DISK;
   try {
@@ -1711,10 +1766,14 @@ function findDevice() {
   return { dev: found[0] };
 }
 
-function bindDir(st, src, dst, fresh) {
+// user: 'tree' = the runner user's cache directory (it owns the source and every directory made for the target);
+// 'path' = only the directories made for the target are the user's (the git mirror stays root's, read-only to jobs).
+function bindDir(st, src, dst, fresh, user) {
   mkdir(src);
-  mkdir(dst);
+  const made = mkdir(dst);
+  if (user && made && !own(made)) return false;
   if (fresh && !run('cp', ['-a', dst + '/.', src + '/'], { timeout: 30000 }).ok) return false;
+  if (user === 'tree' && !own(src)) return false;
   if (!run('mount', ['--bind', src, dst], { timeout: 10000 }).ok) return false;
   st.binds.push(dst);
   saveState(st);
@@ -1737,7 +1796,8 @@ function seed(mirror) {
   const tip = git(['--git-dir', mirrorDir, 'rev-parse', '--verify', '--quiet', 'HEAD^{commit}']);
   const sha = tip.out.trim();
   if (!tip.ok || !/^[0-9a-f]{40,64}$/.test(sha)) return false;
-  mkdir(ws);
+  const made = mkdir(ws);
+  if (made && !own(made)) return false;
   try {
     if (!git(['-C', ws, 'init', '-q']).ok) throw new Error('init');
     const objects = path.join(ws, '.git', 'objects');
@@ -1746,6 +1806,7 @@ function seed(mirror) {
     fs.writeFileSync(path.join(objects, 'info', 'alternates'), rel + String.fromCharCode(10));
     if (!git(['-C', ws, 'remote', 'add', 'origin', url]).ok) throw new Error('remote');
     if (!git(['-C', ws, 'update-ref', '--no-deref', 'HEAD', sha]).ok) throw new Error('ref');
+    if (!own(path.join(ws, '.git'))) throw new Error('own');
   } catch (e) {
     fs.rmSync(path.join(ws, '.git'), { recursive: true, force: true });
     throw e;
@@ -1855,7 +1916,7 @@ async function mountAll(boot, st, claims) {
   if (opened) return opened;
 
   for (const name of Object.keys(DIRS)) {
-    if (!bindDir(st, path.join(MOUNT, 'data', name), ROOT + DIRS[name], un.fresh)) return 'bind_failed';
+    if (!bindDir(st, path.join(MOUNT, 'data', name), ROOT + DIRS[name], un.fresh, 'tree')) return 'bind_failed';
   }
 
   if (lookPath('docker')) {
@@ -1873,7 +1934,15 @@ async function mountAll(boot, st, claims) {
     saveState(st);
   }
 
-  if (!bindDir(st, path.join(MOUNT, 'git'), GIT_DIR, un.fresh)) return 'bind_failed';
+  if (OWNER) {
+    try {
+      mkdir(path.join(MOUNT, 'git'));
+      shareTree(path.join(MOUNT, 'git'));
+    } catch (e) {
+      return 'bind_failed';
+    }
+  }
+  if (!bindDir(st, path.join(MOUNT, 'git'), GIT_DIR, un.fresh, 'path')) return 'bind_failed';
 
   try {
     st.seeded = seed(un.mirror);
@@ -1901,8 +1970,12 @@ async function main() {
   let reason = null;
   try {
     if (typeof process.getuid === 'function' && process.getuid() !== 0 && !ROOT) reason = 'other';
+    else if (E.CI_ROUTER_VOLUME_USER && boot.kind !== 'fscrypt' && !(OWNER = lookupOwner(E.CI_ROUTER_VOLUME_USER))) reason = 'other';
     else if (![claims.repositoryId, claims.runId, claims.runAttempt].every((n) => Number.isInteger(n) && n > 0)) reason = 'unlock_error';
-    else reason = await mountAll(boot, st, claims);
+    else {
+      if (OWNER) DIRS = homeDirs(OWNER.home);
+      reason = await mountAll(boot, st, claims);
+    }
   } catch (e) {
     reason = 'other';
   }

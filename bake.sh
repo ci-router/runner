@@ -232,8 +232,8 @@ cargo --version >/dev/null
 rustup --version >/dev/null 2>&1
 # The pinned actions/runner, exactly as the bootstrap installs it.
 mkdir -p /opt/actions-runner /opt/ci-router && cd /opt/actions-runner
-curl -fsSL -o runner.tar.gz https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-linux-x64-2.338.2.tar.gz
-echo "baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40  runner.tar.gz" | sha256sum -c -
+curl -fsSL -o runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-linux-x64-2.339.0.tar.gz
+echo "f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599  runner.tar.gz" | sha256sum -c -
 # Root-owned, not the archive's uid 1001: the agents37 build manifest refuses binaries a non-root user owns.
 tar xzf runner.tar.gz --strip-components=1 --no-same-owner
 rm -f runner.tar.gz
@@ -250,4 +250,4 @@ gh --version >/dev/null
 # Keep Alpine Node runtimes for JavaScript actions in Alpine job containers; drop only package lists.
 rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 # Last: the marker says the steps above all finished.
-printf '%s\n' "2.338.2" > /opt/ci-router/baked
+printf '%s\n' "2.339.0" > /opt/ci-router/baked

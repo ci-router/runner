@@ -3128,7 +3128,7 @@ async function forkSeal(key, aad, cap) {
 }
 
 const SEAL_MS = num('CI_ROUTER_VOLUME_SEAL_MS', 600000);
-const WAIT_MS = num('CI_ROUTER_VOLUME_TRANSFER_WAIT_MS', 300000);
+const WAIT_MS = num('CI_ROUTER_VOLUME_TRANSFER_WAIT_MS', 1800000);
 const POLL_MS = num('CI_ROUTER_VOLUME_POLL_MS', 2000);
 
 async function awaitTransfer(boot) {
@@ -3657,7 +3657,7 @@ esac
 VOL_N="$PWD/externals/node24/bin/node"
 if [ -e "$VOL_DIR/seal" ] && [ -x "$VOL_N" ]; then
   if command -v timeout >/dev/null 2>&1; then
-    timeout -k 5 960 "$VOL_N" "$PWD/ci-router-volume-end.cjs" "$VOL_DIR" </dev/null || true
+    timeout -k 5 2460 "$VOL_N" "$PWD/ci-router-volume-end.cjs" "$VOL_DIR" </dev/null || true
   else
     "$VOL_N" "$PWD/ci-router-volume-end.cjs" "$VOL_DIR" </dev/null || true
   fi

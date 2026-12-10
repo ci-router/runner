@@ -1308,10 +1308,53 @@ function restoreDockerStore(pinned) {
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const dockerdRunning = () => run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).ok;
-// A briq's dockerd is a plain background process: stopped by signal, started again in its own session without the
-// runner's RUNNER_TRACKING_ID (the runner's orphan cleanup would kill it), and up only once the socket answers.
+// A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
+// runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
+// and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
+// its own and DOCKER_INSECURE_NO_IPTABLES_RAW, and a bare dockerd there waits on that containerd and never comes up).
+const DOCKERD_BIN = /^(dockerd|\/usr(\/local)?\/s?bin\/dockerd|\/s?bin\/dockerd)$/;
+const DOCKERD_ENV = /^DOCKER_(INSECURE_NO_IPTABLES_RAW|RAMDISK|TMPDIR|MIN_API_VERSION|DEBUG)$/;
+let dockerdAsFound = null;
+const dockerdFoundFile = () => path.join(STATE_DIR, 'dockerd-found.json');
+function captureDockerd() {
+  dockerdAsFound = null;
+  try {
+    fs.unlinkSync(dockerdFoundFile());
+  } catch (e) {
+    dockerdAsFound = null;
+  }
+  try {
+    const pid = (run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).out.split('\n')[0] || '').trim();
+    if (!/^[0-9]+$/.test(pid)) return;
+    const argv = fs.readFileSync(ROOT + '/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
+    if (argv.length === 0 || !DOCKERD_BIN.test(argv[0])) return;
+    const env = {};
+    for (const kv of fs.readFileSync(ROOT + '/proc/' + pid + '/environ', 'utf8').split('\0')) {
+      const i = kv.indexOf('=');
+      if (i > 0 && DOCKERD_ENV.test(kv.slice(0, i))) env[kv.slice(0, i)] = kv.slice(i + 1);
+    }
+    dockerdAsFound = { argv: argv, env: env };
+    fs.writeFileSync(dockerdFoundFile(), JSON.stringify(dockerdAsFound) + '\n', { mode: 0o600 });
+  } catch (e) {
+    return;
+  }
+}
+function foundDockerd() {
+  if (dockerdAsFound) return dockerdAsFound;
+  try {
+    const f = JSON.parse(fs.readFileSync(dockerdFoundFile(), 'utf8'));
+    if (!Array.isArray(f.argv) || f.argv.length === 0 || !f.argv.every((a) => typeof a === 'string') || !DOCKERD_BIN.test(f.argv[0])) return null;
+    const env = {};
+    for (const k of Object.keys(f.env || {})) if (DOCKERD_ENV.test(k) && typeof f.env[k] === 'string') env[k] = f.env[k];
+    dockerdAsFound = { argv: f.argv, env: env };
+    return dockerdAsFound;
+  } catch (e) {
+    return null;
+  }
+}
 function plainDockerStop() {
   if (!dockerdRunning()) return true;
+  captureDockerd();
   run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
   const until = Date.now() + 20000;
   while (Date.now() < until) {
@@ -1321,7 +1364,8 @@ function plainDockerStop() {
   return false;
 }
 function plainDockerStart() {
-  const env = Object.assign({}, process.env);
+  const found = foundDockerd();
+  const env = Object.assign({}, process.env, found ? found.env : {});
   delete env.RUNNER_TRACKING_ID;
   let out = 'ignore';
   try {
@@ -1330,7 +1374,7 @@ function plainDockerStart() {
     out = 'ignore';
   }
   try {
-    childProcess.spawn('setsid', ['dockerd'], { detached: true, stdio: ['ignore', out, out], env: env }).unref();
+    childProcess.spawn('setsid', found ? found.argv : ['dockerd'], { detached: true, stdio: ['ignore', out, out], env: env }).unref();
   } catch (e) {
     return false;
   }
@@ -2025,7 +2069,13 @@ async function main() {
   await report(boot, { phase: 'mounted', seeded: st.seeded, ms: Date.now() - T0 });
 }
 
-main().then(() => process.exit(0), () => process.exit(0));
+if (process.argv[3] === 'restart-dockerd') {
+  // The job-started shim, when this script was killed with Docker stopped: Docker is started again as it was found.
+  plainDockerStart();
+  process.exit(0);
+} else {
+  main().then(() => process.exit(0), () => process.exit(0));
+}
 CI_ROUTER_VOLUME_START_EOF
   cat > ci-router-volume-completed.cjs <<'CI_ROUTER_VOLUME_COMPLETED_EOF' || return 1
 'use strict';
@@ -2193,10 +2243,53 @@ function restoreDockerStore(pinned) {
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const dockerdRunning = () => run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).ok;
-// A briq's dockerd is a plain background process: stopped by signal, started again in its own session without the
-// runner's RUNNER_TRACKING_ID (the runner's orphan cleanup would kill it), and up only once the socket answers.
+// A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
+// runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
+// and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
+// its own and DOCKER_INSECURE_NO_IPTABLES_RAW, and a bare dockerd there waits on that containerd and never comes up).
+const DOCKERD_BIN = /^(dockerd|\/usr(\/local)?\/s?bin\/dockerd|\/s?bin\/dockerd)$/;
+const DOCKERD_ENV = /^DOCKER_(INSECURE_NO_IPTABLES_RAW|RAMDISK|TMPDIR|MIN_API_VERSION|DEBUG)$/;
+let dockerdAsFound = null;
+const dockerdFoundFile = () => path.join(STATE_DIR, 'dockerd-found.json');
+function captureDockerd() {
+  dockerdAsFound = null;
+  try {
+    fs.unlinkSync(dockerdFoundFile());
+  } catch (e) {
+    dockerdAsFound = null;
+  }
+  try {
+    const pid = (run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).out.split('\n')[0] || '').trim();
+    if (!/^[0-9]+$/.test(pid)) return;
+    const argv = fs.readFileSync(ROOT + '/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
+    if (argv.length === 0 || !DOCKERD_BIN.test(argv[0])) return;
+    const env = {};
+    for (const kv of fs.readFileSync(ROOT + '/proc/' + pid + '/environ', 'utf8').split('\0')) {
+      const i = kv.indexOf('=');
+      if (i > 0 && DOCKERD_ENV.test(kv.slice(0, i))) env[kv.slice(0, i)] = kv.slice(i + 1);
+    }
+    dockerdAsFound = { argv: argv, env: env };
+    fs.writeFileSync(dockerdFoundFile(), JSON.stringify(dockerdAsFound) + '\n', { mode: 0o600 });
+  } catch (e) {
+    return;
+  }
+}
+function foundDockerd() {
+  if (dockerdAsFound) return dockerdAsFound;
+  try {
+    const f = JSON.parse(fs.readFileSync(dockerdFoundFile(), 'utf8'));
+    if (!Array.isArray(f.argv) || f.argv.length === 0 || !f.argv.every((a) => typeof a === 'string') || !DOCKERD_BIN.test(f.argv[0])) return null;
+    const env = {};
+    for (const k of Object.keys(f.env || {})) if (DOCKERD_ENV.test(k) && typeof f.env[k] === 'string') env[k] = f.env[k];
+    dockerdAsFound = { argv: f.argv, env: env };
+    return dockerdAsFound;
+  } catch (e) {
+    return null;
+  }
+}
 function plainDockerStop() {
   if (!dockerdRunning()) return true;
+  captureDockerd();
   run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
   const until = Date.now() + 20000;
   while (Date.now() < until) {
@@ -2206,7 +2299,8 @@ function plainDockerStop() {
   return false;
 }
 function plainDockerStart() {
-  const env = Object.assign({}, process.env);
+  const found = foundDockerd();
+  const env = Object.assign({}, process.env, found ? found.env : {});
   delete env.RUNNER_TRACKING_ID;
   let out = 'ignore';
   try {
@@ -2215,7 +2309,7 @@ function plainDockerStart() {
     out = 'ignore';
   }
   try {
-    childProcess.spawn('setsid', ['dockerd'], { detached: true, stdio: ['ignore', out, out], env: env }).unref();
+    childProcess.spawn('setsid', found ? found.argv : ['dockerd'], { detached: true, stdio: ['ignore', out, out], env: env }).unref();
   } catch (e) {
     return false;
   }
@@ -2604,10 +2698,53 @@ function restoreDockerStore(pinned) {
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const dockerdRunning = () => run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).ok;
-// A briq's dockerd is a plain background process: stopped by signal, started again in its own session without the
-// runner's RUNNER_TRACKING_ID (the runner's orphan cleanup would kill it), and up only once the socket answers.
+// A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
+// runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
+// and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
+// its own and DOCKER_INSECURE_NO_IPTABLES_RAW, and a bare dockerd there waits on that containerd and never comes up).
+const DOCKERD_BIN = /^(dockerd|\/usr(\/local)?\/s?bin\/dockerd|\/s?bin\/dockerd)$/;
+const DOCKERD_ENV = /^DOCKER_(INSECURE_NO_IPTABLES_RAW|RAMDISK|TMPDIR|MIN_API_VERSION|DEBUG)$/;
+let dockerdAsFound = null;
+const dockerdFoundFile = () => path.join(STATE_DIR, 'dockerd-found.json');
+function captureDockerd() {
+  dockerdAsFound = null;
+  try {
+    fs.unlinkSync(dockerdFoundFile());
+  } catch (e) {
+    dockerdAsFound = null;
+  }
+  try {
+    const pid = (run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).out.split('\n')[0] || '').trim();
+    if (!/^[0-9]+$/.test(pid)) return;
+    const argv = fs.readFileSync(ROOT + '/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
+    if (argv.length === 0 || !DOCKERD_BIN.test(argv[0])) return;
+    const env = {};
+    for (const kv of fs.readFileSync(ROOT + '/proc/' + pid + '/environ', 'utf8').split('\0')) {
+      const i = kv.indexOf('=');
+      if (i > 0 && DOCKERD_ENV.test(kv.slice(0, i))) env[kv.slice(0, i)] = kv.slice(i + 1);
+    }
+    dockerdAsFound = { argv: argv, env: env };
+    fs.writeFileSync(dockerdFoundFile(), JSON.stringify(dockerdAsFound) + '\n', { mode: 0o600 });
+  } catch (e) {
+    return;
+  }
+}
+function foundDockerd() {
+  if (dockerdAsFound) return dockerdAsFound;
+  try {
+    const f = JSON.parse(fs.readFileSync(dockerdFoundFile(), 'utf8'));
+    if (!Array.isArray(f.argv) || f.argv.length === 0 || !f.argv.every((a) => typeof a === 'string') || !DOCKERD_BIN.test(f.argv[0])) return null;
+    const env = {};
+    for (const k of Object.keys(f.env || {})) if (DOCKERD_ENV.test(k) && typeof f.env[k] === 'string') env[k] = f.env[k];
+    dockerdAsFound = { argv: f.argv, env: env };
+    return dockerdAsFound;
+  } catch (e) {
+    return null;
+  }
+}
 function plainDockerStop() {
   if (!dockerdRunning()) return true;
+  captureDockerd();
   run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
   const until = Date.now() + 20000;
   while (Date.now() < until) {
@@ -2617,7 +2754,8 @@ function plainDockerStop() {
   return false;
 }
 function plainDockerStart() {
-  const env = Object.assign({}, process.env);
+  const found = foundDockerd();
+  const env = Object.assign({}, process.env, found ? found.env : {});
   delete env.RUNNER_TRACKING_ID;
   let out = 'ignore';
   try {
@@ -2626,7 +2764,7 @@ function plainDockerStart() {
     out = 'ignore';
   }
   try {
-    childProcess.spawn('setsid', ['dockerd'], { detached: true, stdio: ['ignore', out, out], env: env }).unref();
+    childProcess.spawn('setsid', found ? found.argv : ['dockerd'], { detached: true, stdio: ['ignore', out, out], env: env }).unref();
   } catch (e) {
     return false;
   }
@@ -3097,7 +3235,7 @@ if [ -x "$N" ]; then
     systemctl start docker.service >/dev/null 2>&1 || true
   fi
   if [ "$DOCKER_WAS" = 2 ] && ! pgrep -x dockerd >/dev/null 2>&1; then
-    ( unset RUNNER_TRACKING_ID; setsid dockerd >>/var/log/dockerd.log 2>&1 </dev/null & ) || true
+    ( unset RUNNER_TRACKING_ID; "$N" "$D/ci-router-volume-start.cjs" "$D/ci-router-volume" restart-dockerd </dev/null >/dev/null 2>&1 & ) || true
   fi
 fi
 exit 0

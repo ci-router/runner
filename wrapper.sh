@@ -1158,11 +1158,14 @@ const FS_OUTER = ROOT + "/run/ci-router-outer";
 // briq named volumes (D28): the cache is an fscrypt directory on the briq's /ci volume, bound over the briq layout's
 // directories, and Docker is a plain background dockerd (no systemd in the image).
 let PLAIN_DOCKER = false;
+// The store is also pinned to overlay2 (a briq's /ci volume only): a Docker the guest already runs keeps its own driver.
+let PIN_OVERLAY2 = false;
 function useFscrypt() {
   MOUNT = ROOT + "/run/ci-router-outer/.ci-router/cache";
   DIRS = {"npm":"/ci/cache/npm","pnpm":"/ci/cache/pnpm","yarn":"/ci/cache/yarn","pip":"/ci/cache/pip","xdg":"/ci/cache/xdg","go-build":"/ci/cache/go-build","go-mod":"/ci/cache/go-mod","cargo-registry":"/ci/cache/cargo-registry","cargo-git":"/ci/cache/cargo-git","toolcache":"/ci/toolcache"};
   DOCKER_DIR = ROOT + "/ci/docker";
   PLAIN_DOCKER = true;
+  PIN_OVERLAY2 = true;
 }
 const MAPPER = 'ci-router-volume';
 const MAPPER_DEV = '/dev/mapper/' + MAPPER;
@@ -1174,6 +1177,9 @@ const num = (name, dflt) => {
 };
 const RETRY_MS = num('CI_ROUTER_VOLUME_RETRY_MS', 1000);
 process.env.PATH = (E.PATH || '') + (E.CI_ROUTER_VOLUME_SBIN !== undefined ? E.CI_ROUTER_VOLUME_SBIN : ':/usr/local/sbin:/usr/sbin:/sbin');
+
+// A guest that was not booted by systemd (PID 1 is a plain init, as on Orble) has no unit to stop: Docker is a background dockerd.
+if (!fs.existsSync(ROOT + '/run/systemd/system')) PLAIN_DOCKER = true;
 
 let deadline = T0;
 let timedOut = false;
@@ -1280,7 +1286,7 @@ function pinDockerStore() {
     if (typeof cfg !== 'object' || cfg === null || Array.isArray(cfg)) return null;
     if (cfg.features !== undefined && (typeof cfg.features !== 'object' || cfg.features === null || Array.isArray(cfg.features))) return null;
     const features = cfg.features || {};
-    const driver = PLAIN_DOCKER && cfg['storage-driver'] !== 'overlay2';
+    const driver = PIN_OVERLAY2 && cfg['storage-driver'] !== 'overlay2';
     if (features['containerd-snapshotter'] === false && !driver) return null;
     cfg.features = Object.assign({}, features, { 'containerd-snapshotter': false });
     if (driver) cfg['storage-driver'] = 'overlay2';
@@ -1335,7 +1341,17 @@ function plainDockerStart() {
   }
   return false;
 }
-const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok);
+// A guest may run Docker without both systemd units (no docker.socket, or no unit at all): systemctl stop of a unit that
+// is not loaded exits non-zero though nothing needs stopping. Stop what is loaded, then require that no dockerd runs.
+function systemdDockerStop() {
+  if (run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok) return true;
+  const loaded = ['docker.socket', 'docker.service'].filter(
+    (unit) => run('systemctl', ['show', '-p', 'LoadState', '--value', unit], { timeout: 10000, force: true }).out.trim() === 'loaded',
+  );
+  if (loaded.length > 0 && !run('systemctl', ['stop'].concat(loaded), { timeout: 20000, force: true }).ok) return false;
+  return !dockerdRunning();
+}
+const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : systemdDockerStop());
 const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
 
 async function unmount(p) {
@@ -2027,11 +2043,14 @@ const FS_OUTER = ROOT + "/run/ci-router-outer";
 // briq named volumes (D28): the cache is an fscrypt directory on the briq's /ci volume, bound over the briq layout's
 // directories, and Docker is a plain background dockerd (no systemd in the image).
 let PLAIN_DOCKER = false;
+// The store is also pinned to overlay2 (a briq's /ci volume only): a Docker the guest already runs keeps its own driver.
+let PIN_OVERLAY2 = false;
 function useFscrypt() {
   MOUNT = ROOT + "/run/ci-router-outer/.ci-router/cache";
   DIRS = {"npm":"/ci/cache/npm","pnpm":"/ci/cache/pnpm","yarn":"/ci/cache/yarn","pip":"/ci/cache/pip","xdg":"/ci/cache/xdg","go-build":"/ci/cache/go-build","go-mod":"/ci/cache/go-mod","cargo-registry":"/ci/cache/cargo-registry","cargo-git":"/ci/cache/cargo-git","toolcache":"/ci/toolcache"};
   DOCKER_DIR = ROOT + "/ci/docker";
   PLAIN_DOCKER = true;
+  PIN_OVERLAY2 = true;
 }
 const MAPPER = 'ci-router-volume';
 const MAPPER_DEV = '/dev/mapper/' + MAPPER;
@@ -2043,6 +2062,9 @@ const num = (name, dflt) => {
 };
 const RETRY_MS = num('CI_ROUTER_VOLUME_RETRY_MS', 1000);
 process.env.PATH = (E.PATH || '') + (E.CI_ROUTER_VOLUME_SBIN !== undefined ? E.CI_ROUTER_VOLUME_SBIN : ':/usr/local/sbin:/usr/sbin:/sbin');
+
+// A guest that was not booted by systemd (PID 1 is a plain init, as on Orble) has no unit to stop: Docker is a background dockerd.
+if (!fs.existsSync(ROOT + '/run/systemd/system')) PLAIN_DOCKER = true;
 
 let deadline = T0;
 let timedOut = false;
@@ -2149,7 +2171,7 @@ function pinDockerStore() {
     if (typeof cfg !== 'object' || cfg === null || Array.isArray(cfg)) return null;
     if (cfg.features !== undefined && (typeof cfg.features !== 'object' || cfg.features === null || Array.isArray(cfg.features))) return null;
     const features = cfg.features || {};
-    const driver = PLAIN_DOCKER && cfg['storage-driver'] !== 'overlay2';
+    const driver = PIN_OVERLAY2 && cfg['storage-driver'] !== 'overlay2';
     if (features['containerd-snapshotter'] === false && !driver) return null;
     cfg.features = Object.assign({}, features, { 'containerd-snapshotter': false });
     if (driver) cfg['storage-driver'] = 'overlay2';
@@ -2204,7 +2226,17 @@ function plainDockerStart() {
   }
   return false;
 }
-const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok);
+// A guest may run Docker without both systemd units (no docker.socket, or no unit at all): systemctl stop of a unit that
+// is not loaded exits non-zero though nothing needs stopping. Stop what is loaded, then require that no dockerd runs.
+function systemdDockerStop() {
+  if (run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok) return true;
+  const loaded = ['docker.socket', 'docker.service'].filter(
+    (unit) => run('systemctl', ['show', '-p', 'LoadState', '--value', unit], { timeout: 10000, force: true }).out.trim() === 'loaded',
+  );
+  if (loaded.length > 0 && !run('systemctl', ['stop'].concat(loaded), { timeout: 20000, force: true }).ok) return false;
+  return !dockerdRunning();
+}
+const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : systemdDockerStop());
 const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
 
 async function unmount(p) {
@@ -2422,11 +2454,14 @@ const FS_OUTER = ROOT + "/run/ci-router-outer";
 // briq named volumes (D28): the cache is an fscrypt directory on the briq's /ci volume, bound over the briq layout's
 // directories, and Docker is a plain background dockerd (no systemd in the image).
 let PLAIN_DOCKER = false;
+// The store is also pinned to overlay2 (a briq's /ci volume only): a Docker the guest already runs keeps its own driver.
+let PIN_OVERLAY2 = false;
 function useFscrypt() {
   MOUNT = ROOT + "/run/ci-router-outer/.ci-router/cache";
   DIRS = {"npm":"/ci/cache/npm","pnpm":"/ci/cache/pnpm","yarn":"/ci/cache/yarn","pip":"/ci/cache/pip","xdg":"/ci/cache/xdg","go-build":"/ci/cache/go-build","go-mod":"/ci/cache/go-mod","cargo-registry":"/ci/cache/cargo-registry","cargo-git":"/ci/cache/cargo-git","toolcache":"/ci/toolcache"};
   DOCKER_DIR = ROOT + "/ci/docker";
   PLAIN_DOCKER = true;
+  PIN_OVERLAY2 = true;
 }
 const MAPPER = 'ci-router-volume';
 const MAPPER_DEV = '/dev/mapper/' + MAPPER;
@@ -2438,6 +2473,9 @@ const num = (name, dflt) => {
 };
 const RETRY_MS = num('CI_ROUTER_VOLUME_RETRY_MS', 1000);
 process.env.PATH = (E.PATH || '') + (E.CI_ROUTER_VOLUME_SBIN !== undefined ? E.CI_ROUTER_VOLUME_SBIN : ':/usr/local/sbin:/usr/sbin:/sbin');
+
+// A guest that was not booted by systemd (PID 1 is a plain init, as on Orble) has no unit to stop: Docker is a background dockerd.
+if (!fs.existsSync(ROOT + '/run/systemd/system')) PLAIN_DOCKER = true;
 
 let deadline = T0;
 let timedOut = false;
@@ -2544,7 +2582,7 @@ function pinDockerStore() {
     if (typeof cfg !== 'object' || cfg === null || Array.isArray(cfg)) return null;
     if (cfg.features !== undefined && (typeof cfg.features !== 'object' || cfg.features === null || Array.isArray(cfg.features))) return null;
     const features = cfg.features || {};
-    const driver = PLAIN_DOCKER && cfg['storage-driver'] !== 'overlay2';
+    const driver = PIN_OVERLAY2 && cfg['storage-driver'] !== 'overlay2';
     if (features['containerd-snapshotter'] === false && !driver) return null;
     cfg.features = Object.assign({}, features, { 'containerd-snapshotter': false });
     if (driver) cfg['storage-driver'] = 'overlay2';
@@ -2599,7 +2637,17 @@ function plainDockerStart() {
   }
   return false;
 }
-const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok);
+// A guest may run Docker without both systemd units (no docker.socket, or no unit at all): systemctl stop of a unit that
+// is not loaded exits non-zero though nothing needs stopping. Stop what is loaded, then require that no dockerd runs.
+function systemdDockerStop() {
+  if (run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok) return true;
+  const loaded = ['docker.socket', 'docker.service'].filter(
+    (unit) => run('systemctl', ['show', '-p', 'LoadState', '--value', unit], { timeout: 10000, force: true }).out.trim() === 'loaded',
+  );
+  if (loaded.length > 0 && !run('systemctl', ['stop'].concat(loaded), { timeout: 20000, force: true }).ok) return false;
+  return !dockerdRunning();
+}
+const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : systemdDockerStop());
 const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
 
 async function unmount(p) {
@@ -3039,7 +3087,7 @@ N="$D/externals/node24/bin/node"
 if [ -x "$N" ]; then
   DOCKER_WAS=0
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet docker.service 2>/dev/null; then DOCKER_WAS=1; fi
-  if ! command -v systemctl >/dev/null 2>&1 && pgrep -x dockerd >/dev/null 2>&1; then DOCKER_WAS=2; fi
+  if [ "$DOCKER_WAS" = 0 ] && { ! command -v systemctl >/dev/null 2>&1 || [ ! -e /run/systemd/system ]; } && pgrep -x dockerd >/dev/null 2>&1; then DOCKER_WAS=2; fi
   if command -v timeout >/dev/null 2>&1; then
     timeout -k 2 150 "$N" "$D/ci-router-volume-start.cjs" "$D/ci-router-volume" </dev/null
   else

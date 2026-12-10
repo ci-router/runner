@@ -22,7 +22,7 @@ ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
 COPY --chmod=0755 bake.sh /tmp/bake.sh
 RUN apt-get update -qq \
   && apt-get install -y -qq --no-install-recommends \
-       e2fsprogs git gzip openssh-client python3 sudo tar \
+       e2fsprogs git gzip iptables openssh-client python3 sudo tar \
        >/dev/null \
   && /tmp/bake.sh \
   && rm -f /tmp/bake.sh \

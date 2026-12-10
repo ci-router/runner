@@ -1307,7 +1307,23 @@ function restoreDockerStore(pinned) {
 }
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const dockerdRunning = () => run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).ok;
+// A dockerd that exited but was not reaped still matches pgrep: a non-root runner is exec'd under runuser, which waits
+// only for its own child, so the dockerd the bootstrap started in the background stays a zombie after the stop. A zombie
+// is not running; a pid whose state cannot be read counts as running.
+function zombie(pid) {
+  try {
+    const stat = fs.readFileSync(ROOT + '/proc/' + pid + '/stat', 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+  } catch (e) {
+    return false;
+  }
+}
+const dockerdRunning = () => {
+  const r = run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true });
+  if (!r.ok) return false;
+  const pids = r.out.split('\n').map((s) => s.trim()).filter((s) => /^[0-9]+$/.test(s));
+  return pids.length === 0 || pids.some((pid) => !zombie(pid));
+};
 // A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
 // runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
 // and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
@@ -2242,7 +2258,23 @@ function restoreDockerStore(pinned) {
 }
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const dockerdRunning = () => run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).ok;
+// A dockerd that exited but was not reaped still matches pgrep: a non-root runner is exec'd under runuser, which waits
+// only for its own child, so the dockerd the bootstrap started in the background stays a zombie after the stop. A zombie
+// is not running; a pid whose state cannot be read counts as running.
+function zombie(pid) {
+  try {
+    const stat = fs.readFileSync(ROOT + '/proc/' + pid + '/stat', 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+  } catch (e) {
+    return false;
+  }
+}
+const dockerdRunning = () => {
+  const r = run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true });
+  if (!r.ok) return false;
+  const pids = r.out.split('\n').map((s) => s.trim()).filter((s) => /^[0-9]+$/.test(s));
+  return pids.length === 0 || pids.some((pid) => !zombie(pid));
+};
 // A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
 // runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
 // and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
@@ -2697,7 +2729,23 @@ function restoreDockerStore(pinned) {
 }
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-const dockerdRunning = () => run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).ok;
+// A dockerd that exited but was not reaped still matches pgrep: a non-root runner is exec'd under runuser, which waits
+// only for its own child, so the dockerd the bootstrap started in the background stays a zombie after the stop. A zombie
+// is not running; a pid whose state cannot be read counts as running.
+function zombie(pid) {
+  try {
+    const stat = fs.readFileSync(ROOT + '/proc/' + pid + '/stat', 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+  } catch (e) {
+    return false;
+  }
+}
+const dockerdRunning = () => {
+  const r = run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true });
+  if (!r.ok) return false;
+  const pids = r.out.split('\n').map((s) => s.trim()).filter((s) => /^[0-9]+$/.test(s));
+  return pids.length === 0 || pids.some((pid) => !zombie(pid));
+};
 // A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
 // runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
 // and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of

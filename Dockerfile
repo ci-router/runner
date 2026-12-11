@@ -15,8 +15,9 @@ ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
 # dependencies, Node 22, Rust and build-essential, the /opt/ci-router/baked marker. The extra tools
 # below go in the same layer and the bake removes the apt lists at its end, so no layer keeps them.
 # The same script bakes the VM images of the other providers. The pinned version and sha256 are in it.
-# The image bakes Buildx, not the Docker daemon: a Docker job installs and starts the daemon at boot
-# (BAKED_DOCKER_START, docs/prebaked-images.md).
+# The image bakes Buildx and, in its own layer below, the Docker packages (SYL-811): a briq booted for an ordinary job
+# is rebound by GitHub to a `container:` job of the same run, so docker must be on it, not installed by the Docker
+# job's prelude only (BAKED_DOCKER_START, docs/prebaked-images.md), which then skips its apt install.
 # fscryptctl (briq named volumes, D28, docs/briq-volumes.md) is not packaged on Ubuntu 24.04: it is built here from
 # its pinned release tarball with the bake's build-essential.
 COPY --chmod=0755 bake.sh /tmp/bake.sh
@@ -42,5 +43,15 @@ RUN apt-get update -qq \
   && install -m 0755 /tmp/fscryptctl-1.3.0/fscryptctl /usr/local/bin/fscryptctl \
   && rm -rf /tmp/fscryptctl.tar.gz /tmp/fscryptctl-1.3.0 \
   && mkdir -p /opt/hostedtoolcache
+# The packages the Docker prelude would apt-install on every Docker boot (BAKED_DOCKER_START): the daemon, Compose v2 and
+# iptables (already above). Same packages, same distro; Buildx stays the bake's pinned plugin.
+RUN apt-get update -qq \
+  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+       docker.io docker-compose-v2 iptables \
+       >/dev/null \
+  && rm -rf /var/lib/apt/lists/* \
+  && dockerd --version \
+  && docker compose version \
+  && docker buildx version
 COPY --chmod=0755 wrapper.sh /opt/actions-runner/wrapper.sh
 COPY --chmod=0755 entrypoint.sh /opt/ci-router/entrypoint.sh

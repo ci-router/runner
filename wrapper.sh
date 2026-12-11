@@ -1076,6 +1076,7 @@ cat > ci-router-job-started.sh <<'CI_ROUTER_HOOK_SHIM_EOF'
 # ci-router job-started hook (runs before any workflow step; see packages/runner/src/admission.ts).
 FLUSH=3
 D=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
+if [ -r "$D/ci-router-docker-note" ]; then cat "$D/ci-router-docker-note" 2>/dev/null; fi
 
 pid_comm() {
   if [ -r "/proc/$1/comm" ]; then cat "/proc/$1/comm" 2>/dev/null; else ps -o comm= -p "$1" 2>/dev/null; fi

@@ -3588,6 +3588,9 @@ export RUNNER_ALLOW_RUNASROOT=1
 # setsid: without its own session the runner would share the boot's, whose disconnect HUP would then end it.
 DEFSIG=
 if env --default-signal=HUP,INT,QUIT true 2>/dev/null; then DEFSIG='env --default-signal=HUP,INT,QUIT'; fi
+# runner_diag reads only the runner logs written after this file (none from a bake).
+DIAG_FROM="$TMPD/ci-router-diag-from"
+: > "$DIAG_FROM" 2>/dev/null || true
 if command -v setsid >/dev/null 2>&1; then (umask 022; exec setsid $DEFSIG ./run.sh --jitconfig "$JIT") & else (umask 022; exec ./run.sh --jitconfig "$JIT") & fi
 RUNNER=$!
 
@@ -3947,9 +3950,25 @@ if [ "$HOST_PROBES" = 1 ]; then
   fi
   case "$PROBE_OUT" in "{"*"}") PROBE_JSON=$PROBE_OUT ;; esac
 fi
+runner_diag() {
+  command -v timeout >/dev/null 2>&1 || { echo null; return 0; }
+  rd=$(for p in Runner Worker; do f=$(ls -1t _diag/"$p"_*.log 2>/dev/null | head -n 1)
+    [ -f "$f" ] && [ ! -L "$f" ] && [ "$f" -nt "$DIAG_FROM" ] && timeout -s KILL 2 tail -c 262144 -- "$f"
+  done 2>/dev/null | timeout -s KILL 2 awk 'BEGIN{k[++n]="time used runner received job message";v[n]="jobReceived";k[++n]="Acknowledge returned job-not-found";v[n]="ackJobNotFound";k[++n]="Skipping message Job.";v[n]="acquireSkipped";k[++n]="exception from acquiring job message";v[n]="acquireFailed";k[++n]="Unable to renew job request";v[n]="firstRenewFailed";k[++n]="NotFoundException received when renew job";v[n]="renewJobNotFound";k[++n]="Job cancellation request ";v[n]="cancelReceived";k[++n]="Worker Dispatch failed";v[n]="dispatchFailed";k[++n]="worker encounter an unhandled exception";v[n]="workerCrashed";k[++n]="Worker finished for job ";v[n]="workerFinished";k[++n]="Job has finished at backend";v[n]="jobFinishedAtBackend";k[++n]="Cancellation/Shutdown message received.";v[n]="workerCancelled";k[++n]="Job initialize failed.";v[n]="jobInitFailed";k[++n]="Run all job steps.";v[n]="stepsStarted";k[++n]="attempting to complete job";v[n]="completeJobFailed"}
+substr($0,1,1)=="["&&substr($0,21,2)=="Z "{t=substr($0,13,8)
+if(t~/^[0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/){s=substr(t,1,2)*3600+substr(t,4,2)*60+substr(t,7,2);if(b=="")b=s;o=s-b;if(o<0)o+=86400}
+for(i=1;i<=n;i++)if(!(v[i] in a)&&index($0,k[i]))a[v[i]]=o+0
+if(index($0,"Worker finished for job ")&&match($0,/Code: -?[0-9]+$/)&&RLENGTH<11)c=substr($0,RSTART+6)+0
+if(substr($0,23,4)=="ERR "){x=$0;while(m<8&&match(x,/[A-Z][A-Za-z0-9]*(\.[A-Z][A-Za-z0-9]*)+Exception/)){e=substr(x,RSTART,RLENGTH);x=substr(x,RSTART+RLENGTH);if(length(e)<121&&!(e in d)){d[e]=1;r=r q "\"" e "\"";q=",";m++}}}}
+END{for(i=1;i<=n;i++)if(v[i] in a){j=j p "\"" v[i] "\":" a[v[i]];p=","}
+if(j!=""||m)printf "{\"markers\":{%s},\"workerExitCode\":%s,\"errors\":[%s]}",j,(c==""?"null":c),r}' 2>/dev/null) || rd=
+  case "$rd" in '{'*'}') printf '%s' "$rd" ;; *) echo null ;; esac
+}
+RUNNER_DIAG=$(runner_diag)
+case "$RUNNER_DIAG" in "{"*"}") ;; *) RUNNER_DIAG=null ;; esac
 
-BODY=$(printf '{"durationSec": %s, "cpuStealPct": %s, "memPeakPct": %s, "cpuAvgPct": %s, "cpuSatPct": %s, "cpuIowaitPct": %s, "diskPeakPct": %s, "oomKills": %s, "samples": %s, "exitCode": %s, "vcpus": %s, "memTotalMb": %s, "status": "%s", "vmUptimeAtStartSec": %s, "runnerUpSec": %s, "jobStartSec": %s, "jobEndSec": %s, "poweroffSec": %s, "netTxBytes": %s, "netRxBytes": %s, "testedSha": %s, "testedRef": %s, "probe": %s, "hostCpu": %s, "hostProbes": %s, "profileSamplesTaken": %s, "profileStop": %s}' \
-  "$DURATION" "$STEAL" "$MEMP" "$CPUAVG" "$CPUSAT" "$CPUIOW" "$DISKP" "$OOMKILLS" "$SAMPLES" "$RC" "$VCPUS" "$MEMTOTAL" "$STATUS" "$UPSTART" "$RUNNERUP" "$JOBSTART" "$JOBEND" "$POWEROFFSEC" "$NETTX" "$NETRX" "$TESTED_SHA" "$TESTED_REF" "$PROBE_JSON" "$HOSTCPU" "$HOSTPROBES" "$PROFTAKEN" "$PROFSTOP")
+BODY=$(printf '{"durationSec": %s, "cpuStealPct": %s, "memPeakPct": %s, "cpuAvgPct": %s, "cpuSatPct": %s, "cpuIowaitPct": %s, "diskPeakPct": %s, "oomKills": %s, "samples": %s, "exitCode": %s, "vcpus": %s, "memTotalMb": %s, "status": "%s", "vmUptimeAtStartSec": %s, "runnerUpSec": %s, "jobStartSec": %s, "jobEndSec": %s, "poweroffSec": %s, "netTxBytes": %s, "netRxBytes": %s, "testedSha": %s, "testedRef": %s, "probe": %s, "hostCpu": %s, "hostProbes": %s, "profileSamplesTaken": %s, "profileStop": %s, "runnerDiag": %s}' \
+  "$DURATION" "$STEAL" "$MEMP" "$CPUAVG" "$CPUSAT" "$CPUIOW" "$DISKP" "$OOMKILLS" "$SAMPLES" "$RC" "$VCPUS" "$MEMTOTAL" "$STATUS" "$UPSTART" "$RUNNERUP" "$JOBSTART" "$JOBEND" "$POWEROFFSEC" "$NETTX" "$NETRX" "$TESTED_SHA" "$TESTED_REF" "$PROBE_JSON" "$HOSTCPU" "$HOSTPROBES" "$PROFTAKEN" "$PROFSTOP" "$RUNNER_DIAG")
 
 curl -fsS -m 10 -X POST "$CIROUTER_TELEMETRY_URL" \
   -H "Authorization: Bearer $TELEMETRY_TOKEN" \

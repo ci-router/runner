@@ -1676,6 +1676,8 @@ const FORK_OUT = ROOT + "/var/lib/ci-router-fork/out";
 const FORK_PART = 67108864;
 const FORK_MAX_ENTRIES = num('CI_ROUTER_FORK_MAX_ENTRIES', 4000000);
 
+let forkUnpackDetail = '';
+const FORK_STDERR_PHRASES = ['No space left on device', 'Permission denied', 'Cannot open', 'Cannot mkdir', 'Cannot utime', 'Cannot change ownership', 'Cannot set', 'Cannot symlink', 'Cannot hard link', 'Cannot create symlink', 'Cannot write', 'Cannot allocate memory', 'Read-only file system', 'Operation not supported', 'Too many open files', 'Unexpected EOF', 'Truncated', 'does not look like a tar archive', 'unsupported format', 'Frame requires too much memory', 'Corrupted block', 'Data corruption'];
 async function forkUnpack(key, archive) {
   const { pipeline } = require('stream/promises');
   let size;
@@ -1692,9 +1694,16 @@ async function forkUnpack(key, archive) {
   } catch (e) {
     return 'verify_failed';
   }
-  const tar = childProcess.spawn('tar', ['-x', '-v', '-p', '--numeric-owner', '--xattrs', '--xattrs-include=*', '-C', MOUNT, '-f', '-'], { stdio: ['pipe', 'pipe', 'ignore'] });
-  const zstd = childProcess.spawn('zstd', ['-d', '-q', '-c'], { stdio: ['pipe', 'pipe', 'ignore'] });
+  const tar = childProcess.spawn('tar', ['-x', '-v', '-p', '--numeric-owner', '--xattrs', '--xattrs-include=*', '-C', MOUNT, '-f', '-'], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const zstd = childProcess.spawn('zstd', ['-d', '-q', '-c'], { stdio: ['pipe', 'pipe', 'pipe'] });
   const closed = [forkClosed(tar), forkClosed(zstd)];
+  const errTail = { tar: '', zstd: '' };
+  for (const [name, child] of [['tar', tar], ['zstd', zstd]]) {
+    child.stderr.on('error', () => {});
+    child.stderr.on('data', (c) => {
+      errTail[name] = (errTail[name] + c.toString('utf8')).slice(-400);
+    });
+  }
   let over = false;
   let entries = 0;
   tar.stdout.on('data', (c) => {
@@ -1741,7 +1750,13 @@ async function forkUnpack(key, archive) {
   }
   const [codes, complete] = await Promise.all([Promise.all(closed), extracted]);
   clearTimeout(killer);
-  return ok && complete && !over && codes[0] === 0 && codes[1] === 0 ? null : 'extract_failed';
+  if (ok && complete && !over && codes[0] === 0 && codes[1] === 0) return null;
+  // What the job's own log shows next to the reason: which stage failed, as exit codes and fixed phrases found in the
+  // children's stderr (never the stderr itself, which names paths of the cache). The router never stores it.
+  const known = (text) => FORK_STDERR_PHRASES.filter((p) => text.includes(p)).join(',');
+  forkUnpackDetail = 'decrypt=' + ok + ' stream=' + complete + ' over=' + over + ' tar=' + codes[0] + ' zstd=' + codes[1] +
+    ' tarSaid=[' + known(errTail.tar) + '] zstdSaid=[' + known(errTail.zstd) + ']';
+  return 'extract_failed';
 }
 
 const START_MS = num('CI_ROUTER_VOLUME_START_MS', 45000);
@@ -2077,6 +2092,7 @@ async function main() {
     st.ok = false;
     saveState(st);
     console.log('ci-router: volume not used (' + why + '); the job runs cold');
+    if (forkUnpackDetail && (why === 'extract_failed' || reason === 'extract_failed')) console.log('ci-router: extract detail: ' + forkUnpackDetail);
     await report(boot, { phase: 'mount_failed', reason: why, ms: Date.now() - T0 });
     return;
   }

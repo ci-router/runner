@@ -1,0 +1,3 @@
+#!/bin/sh
+D=$(cd "$(dirname "$0")" && pwd)
+exec "${CI_ROUTER_CACHE_NODE:-$D/externals/node24/bin/node}" "$D/.ci-router-cache-patch.mjs" "$@"

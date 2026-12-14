@@ -1,0 +1,72 @@
+name: cache-image
+# The briq cache image (up-lab/ci-router infra/Dockerfile.runner-cache): the pinned runner image plus the cache worker
+# and the cache wrapper. Built and pushed here with this repository's own token, like the runner image, so the package is
+# linked to this public repository. The build context (cache-image/) and this file are synced by up-lab/ci-router's
+# "Briq cache image" workflow, which then dispatches this one.
+on:
+  workflow_dispatch:
+    inputs:
+      runner_digest:
+        description: Runner image to layer on (ghcr.io/ci-router/runner@sha256:...)
+        type: string
+        required: true
+permissions:
+  contents: read
+  packages: write
+concurrency:
+  group: cache-image-publication
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Build and push
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ inputs.runner_digest }}
+        run: |
+          set -euo pipefail
+          CACHE=ghcr.io/ci-router/runner-cache
+          [[ "$BASE" =~ ^ghcr\.io/ci-router/runner@sha256:[a-f0-9]{64}$ ]] || { echo "::error::invalid runner digest"; exit 1; }
+          printenv GH_TOKEN | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          inspect() { timeout 45s docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
+          content="$(cd cache-image && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-24)"
+          ref="$CACHE:${BASE##*@sha256:}-$content"
+          error="$(mktemp)"
+          missing=false
+          if digest="$(inspect "$ref" 2>"$error")"; then
+            :
+          elif grep -Fxq -e "ERROR: $ref: not found" -e "$ref: not found" -e "no such manifest: $ref" \
+               -e "ERROR: $ref: manifest unknown" -e "ERROR: $ref: manifest unknown: manifest unknown" "$error"; then
+            missing=true
+          else
+            echo "::error::could not verify whether $ref exists"; exit 1
+          fi
+          if [ "$missing" = true ]; then
+            docker build --pull --build-arg "RUNNER_IMAGE=$BASE" -t "$ref" cache-image
+            docker run --rm "$ref" sh -ec '
+              test -e /opt/ci-router/baked
+              test -x /opt/actions-runner/ci-router-cache-worker
+              test -x /opt/actions-runner/ci-router-cache-patch
+              test -x /opt/actions-runner/ci-router-cache-firewall
+              test -f /opt/actions-runner/.ci-router-cache-worker.mjs
+              test -f /opt/actions-runner/.ci-router-cache-patch.mjs
+              grep -q ci-router-cache /opt/actions-runner/wrapper.sh
+              test -s /opt/ci-router/cache-capable
+              /opt/actions-runner/externals/node24/bin/node --version'
+            docker push "$ref"
+            digest="$(inspect "$ref")"
+          fi
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::invalid digest for $ref"; exit 1; }
+          anon="$(mktemp -d)"
+          printf '%s\n' '{"auths":{}}' > "$anon/config.json"
+          DOCKER_CONFIG="$anon" docker buildx imagetools inspect "$CACHE@$digest" --format '{{.Manifest.Digest}}' > /dev/null \
+            || { echo "::error::$CACHE@$digest is not readable anonymously: make the package public once, then rerun"; exit 1; }
+          echo "pin: $CACHE@$digest"
+          {
+            echo "### Briq cache image"
+            echo "- base: \`$BASE\`"
+            echo "- pin (CI_ROUTER_BRIQ_CACHE_IMAGE): \`$CACHE@$digest\`"
+          } >> "$GITHUB_STEP_SUMMARY"

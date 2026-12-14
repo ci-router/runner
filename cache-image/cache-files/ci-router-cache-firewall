@@ -1,0 +1,36 @@
+#!/bin/sh
+# ci-router-cache-firewall apply|verify (D19, docs/architecture.md "Exposure").
+# The host rule that drops traffic to the cache worker's port unless it arrives on loopback or a
+# Docker bridge. Installed and read back before the worker starts; a host where it cannot be
+# verified keeps GitHub's cache. IPv4 is required; IPv6 only where ip6tables exists. Not root: sudo -n.
+PORT="${CI_ROUTER_CACHE_PORT:-47391}"
+CHAIN=CI_ROUTER_CACHE
+as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
+tools() {
+  command -v iptables >/dev/null 2>&1 || return 1
+  echo iptables
+  if command -v ip6tables >/dev/null 2>&1; then echo ip6tables; fi
+}
+apply() {
+  t=$1
+  as_root "$t" -w -N "$CHAIN" 2>/dev/null || as_root "$t" -w -F "$CHAIN" || return 1
+  as_root "$t" -w -A "$CHAIN" -i lo -j RETURN || return 1
+  as_root "$t" -w -A "$CHAIN" -i docker0 -j RETURN || return 1
+  as_root "$t" -w -A "$CHAIN" -i 'br-+' -j RETURN || return 1
+  as_root "$t" -w -A "$CHAIN" -j DROP || return 1
+  as_root "$t" -w -C INPUT -p tcp --dport "$PORT" -j "$CHAIN" 2>/dev/null \
+    || as_root "$t" -w -I INPUT 1 -p tcp --dport "$PORT" -j "$CHAIN"
+}
+verify() {
+  t=$1
+  as_root "$t" -w -C INPUT -p tcp --dport "$PORT" -j "$CHAIN" 2>/dev/null || return 1
+  rules=$(as_root "$t" -w -S "$CHAIN" 2>/dev/null) || return 1
+  printf '%s\n' "$rules" | grep -q -e '-i lo -j RETURN' || return 1
+  printf '%s\n' "$rules" | grep -q -e "-A $CHAIN -j DROP" || return 1
+}
+list=$(tools) || exit 1
+case "$1" in
+  apply) for t in $list; do apply "$t" || exit 1; done ;;
+  verify) for t in $list; do verify "$t" || exit 1; done ;;
+  *) exit 2 ;;
+esac

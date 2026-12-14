@@ -28,12 +28,12 @@ jobs:
           BASE: ${{ inputs.runner_digest }}
         run: |
           set -euo pipefail
-          CACHE=ghcr.io/ci-router/runner-cache
+          CACHE=ghcr.io/ci-router/runner
           [[ "$BASE" =~ ^ghcr\.io/ci-router/runner@sha256:[a-f0-9]{64}$ ]] || { echo "::error::invalid runner digest"; exit 1; }
           printenv GH_TOKEN | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           inspect() { timeout 45s docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
           content="$(cd cache-image && find . -type f | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -c1-24)"
-          ref="$CACHE:${BASE##*@sha256:}-$content"
+          ref="$CACHE:cache-${BASE##*@sha256:}-$content"
           error="$(mktemp)"
           missing=false
           if digest="$(inspect "$ref" 2>"$error")"; then

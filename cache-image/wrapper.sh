@@ -1968,6 +1968,7 @@ async function unlock(boot, claims) {
       if (!ok) return { reason: 'unlock_error' };
       const answer = { key: key, fresh: body.fresh, writable: body.writable, mirror: body.mirror };
       if (Number.isSafeInteger(body.maxBytes) && body.maxBytes > 0) answer.maxBytes = body.maxBytes;
+      if (body.profile === PROFILE_CARGO_SPLIT && !boot.kind) answer.profile = body.profile;
       if (boot.kind !== 'archive') return answer;
       const a = body.archive;
       const sized = body.fresh || (a && Number.isSafeInteger(a.bytes) && a.bytes > 0 && typeof a.sha256 === 'string' && /^[0-9a-f]{64}$/.test(a.sha256));
@@ -2201,6 +2202,294 @@ async function forkUnpack(key, archive) {
   forkUnpackDetail = 'decrypt=' + ok + ' stream=' + complete + ' over=' + over + ' tar=' + codes[0] + ' zstd=' + codes[1] +
     ' tarSaid=[' + known(errTail.tar) + '] zstdSaid=[' + known(errTail.zstd) + ']';
   return 'extract_failed';
+}
+
+const PROFILE_CARGO_SPLIT = "cargo-split-v1";
+const CARGO_MIN_FREE = num('CI_ROUTER_VOLUME_CARGO_MIN_FREE', 4294967296);
+const CARGO_VARS = ['CARGO_BUILD_BUILD_DIR', 'CARGO_BUILD_DIR', 'CARGO_TARGET_DIR', 'CARGO_BUILD_TARGET_DIR', 'RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER'];
+// Any backslash is refused too: a TOML key can be spelled with escapes ("target\\u002ddir"), which no substring match sees.
+const CARGO_SETTING = /target-dir|build-dir|rustc-wrapper|rustc-workspace-wrapper|include|[\\]/;
+const cleanAbs = (p) => typeof p === 'string' && path.isAbsolute(p) && path.normalize(p) === p && p !== '/';
+const trustedOwner = (st) => st.uid === 0 || (typeof process.getuid === 'function' && st.uid === process.getuid());
+
+// A small regular file's text, undefined when it does not exist, null when it is anything else (a FIFO or device, too large,
+// unreadable). Opened without blocking and checked before it is read: a FIFO planted in the volume must not stall the hook.
+function readSmall(file) {
+  let fd = -1;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > 1048576) return null;
+    return fs.readFileSync(fd, 'utf8');
+  } catch (e) {
+    return e && (e.code === 'ENOENT' || e.code === 'ENOTDIR') ? undefined : null;
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch (e) {
+        fd = -1;
+      }
+    }
+  }
+}
+
+// Every cargo config file Cargo would read for this job's workspace: CARGO_HOME, the home, and each ancestor of the workspace.
+// One that names a target or build directory, a wrapper or an include, or that cannot be read, means the layout is not ours.
+function cargoConfigClean(home) {
+  if (E.CARGO_HOME && !cleanAbs(E.CARGO_HOME)) return false;
+  if (!cleanAbs(E.GITHUB_WORKSPACE)) return false;
+  const dirs = [ROOT + home + '/.cargo'];
+  if (E.CARGO_HOME) dirs.push(ROOT + E.CARGO_HOME);
+  for (let d = E.GITHUB_WORKSPACE; ; d = path.dirname(d)) {
+    dirs.push(path.join(d, '.cargo'));
+    if (d === '/') break;
+  }
+  for (const dir of dirs) {
+    for (const name of ['config.toml', 'config']) {
+      const text = readSmall(dir + '/' + name);
+      if (text === undefined) continue;
+      if (text === null || CARGO_SETTING.test(text)) return false;
+    }
+  }
+  return true;
+}
+
+// The cargo the job's PATH would find first (the runner's own PATH, which is all the hook can see; an empty or relative entry
+// before it makes the answer ambiguous, so it means none), trusted only when it and its
+// directory belong to root (the hook's user) and nobody else can write them: the hook runs it before the job does. A cargo in
+// CARGO_HOME or the home that is another file than that one is ambiguous (a later step may put it first), so it means none.
+function trustedCargo(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    const real = fs.realpathSync.native(file);
+    const st = fs.statSync(real);
+    const parent = fs.statSync(path.dirname(real));
+    if (!st.isFile() || !trustedOwner(st) || (st.mode & 0o022) !== 0 || !trustedOwner(parent) || (parent.mode & 0o022) !== 0) return null;
+    // Never a file the restored disk holds: an earlier job wrote it, and the hook runs it as root.
+    for (const volume of [MOUNT, fs.realpathSync.native(ROOT + DIRS.cache)]) if (real === volume || real.startsWith(volume + '/')) return null;
+    return real;
+  } catch (e) {
+    return null;
+  }
+}
+// The PATH the job's steps will start from. As root it is the hook's own, less the sbin directories the shared preamble
+// appended for the hook's tools; for a non-root runner the shim hands over its PATH, because sudo may have replaced the
+// hook's. Neither known: no cargo is chosen.
+const SBIN_SUFFIX = E.CI_ROUTER_VOLUME_SBIN !== undefined ? E.CI_ROUTER_VOLUME_SBIN : ':/usr/local/sbin:/usr/sbin:/sbin';
+function runnerPath() {
+  if (OWNER) return E.CI_ROUTER_VOLUME_PATH || '';
+  const p = E.PATH || '';
+  return SBIN_SUFFIX && p.endsWith(SBIN_SUFFIX) ? p.slice(0, p.length - SBIN_SUFFIX.length) : p;
+}
+// A non-root runner user must be able to use the file without us knowing its groups: world-executable, and every directory
+// on the way (as spelled, and once links are resolved by the kernel) world-searchable.
+function worldExec(file) {
+  try {
+    const real = fs.realpathSync.native(file);
+    if ((fs.statSync(real).mode & 0o001) === 0) return false;
+    for (const start of [path.dirname(file), path.dirname(real)]) {
+      for (let d = start; ; d = path.dirname(d)) {
+        if ((fs.statSync(d).mode & 0o001) === 0) return false;
+        if (d === '/') break;
+      }
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+function cargoBinary(home) {
+  let found = null;
+  for (const d of runnerPath().split(':')) {
+    if (!path.isAbsolute(d)) return null;
+    const file = d + '/cargo';
+    if (!isExecutable(file)) continue;
+    if (OWNER && !worldExec(file)) return null;
+    found = file;
+    break;
+  }
+  if (!found) return null;
+  const real = trustedCargo(found);
+  if (!real) return null;
+  const implicit = [];
+  if (cleanAbs(E.CARGO_HOME)) implicit.push(ROOT + E.CARGO_HOME + '/bin/cargo');
+  implicit.push(ROOT + home + '/.cargo/bin/cargo');
+  for (const other of implicit) {
+    if (!isExecutable(other)) continue;
+    let otherReal = null;
+    try {
+      otherReal = fs.realpathSync.native(other);
+    } catch (e) {
+      return null;
+    }
+    if (otherReal !== real) return null;
+  }
+  return found;
+}
+function isExecutable(file) {
+  try {
+    fs.accessSync(file, fs.constants.X_OK);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+function cargoVersionOk(bin, home) {
+  const env = { PATH: path.dirname(bin) + ':' + runnerPath(), HOME: home, RUSTUP_AUTO_INSTALL: '0' };
+  for (const name of ['CARGO_HOME', 'RUSTUP_HOME', 'RUSTUP_TOOLCHAIN']) if (E[name]) env[name] = E[name];
+  const r = childProcess.spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 10000, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'ignore'], env: env, cwd: '/' });
+  const m = !r.error && r.status === 0 ? /^cargo ([0-9]+)[.]([0-9]+)[.][0-9]+ [(]/.exec(r.stdout || '') : null;
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  return major > 1 || (major === 1 && minor >= 98);
+}
+
+// 'cir' and 'cargo-v1' below the cache directory: each must be a real directory owned by the job's user that nobody else
+// can write, or is made now (and given to the runner user). A link, another owner or a loose mode is never repaired or followed.
+function cargoDirectory(cache, want) {
+  let parent = fs.realpathSync.native(ROOT + cache);
+  for (const name of "cir/cargo-v1".split('/')) {
+    const p = parent + '/' + name;
+    let st = null;
+    try {
+      st = fs.lstatSync(p);
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') return null;
+    }
+    if (!st) {
+      fs.mkdirSync(p, { mode: 0o755 });
+      if (OWNER) fs.lchownSync(p, want.uid, want.gid);
+      st = fs.lstatSync(p);
+    }
+    if (!sound(st, want)) return null;
+    parent = p;
+  }
+  return parent;
+}
+
+// A real directory of the job's user, usable by that user and not writable by anyone else.
+function sound(st, want) {
+  return st.isDirectory() && !st.isSymbolicLink() && st.uid === want.uid && (st.mode & 0o700) === 0o700 && (st.mode & 0o022) === 0;
+}
+
+// What the Cargo hash directories of an earlier job left: two levels (Cargo's 'ab/cdef...' form below 'cargo-v1') of real,
+// sound directories and nothing else but the layout record. A link or file there would be followed or fail the job's Cargo.
+const PROFILE_DIRS = ['.fingerprint', 'build', 'deps', 'examples', 'incremental'];
+function cargoTreeSound(dir, want) {
+  const level = (d, depth) => {
+    const names = fs.readdirSync(d);
+    if (names.length > 64) return false;
+    for (const name of names) {
+      if (depth === 0 && name === 'layout') continue;
+      const st = fs.lstatSync(d + '/' + name);
+      if (depth < 2 && !sound(st, want)) return false;
+      // The hash directory holds Cargo's tag and info files and its profile directories; a profile directory's own entries
+      // (.fingerprint, build, deps, incremental, ...) are checked for links only, never listed below that.
+      if (depth >= 2 && (st.isSymbolicLink() || st.uid !== want.uid || (!st.isFile() && !st.isDirectory()))) return false;
+      if (depth === 2 && (st.isDirectory() ? !sound(st, want) : name !== 'CACHEDIR.TAG' && name !== '.rustc_info.json')) return false;
+      if (depth === 3 && (name === '.cargo-lock' ? !st.isFile() : PROFILE_DIRS.indexOf(name) >= 0 && !sound(st, want))) return false;
+      if (depth < 3 && st.isDirectory() && !level(d + '/' + name, depth + 1)) return false;
+    }
+    return true;
+  };
+  return level(dir, 0);
+}
+
+// Cargo reuses an artifact only when the absolute paths it was built under are the same: the workspace, CARGO_HOME (the
+// registry sources) and the user's home. The first job to use the directory records them in 'layout' beside it; a later job
+// with any other path or user does not use the directory, and a record that is not a plain file of the job's user is never replaced.
+function cargoLayout(dir, home, want) {
+  const text = ['v1', 'home=' + home, 'cargo_home=' + (E.CARGO_HOME || home + '/.cargo'), 'workspace=' + E.GITHUB_WORKSPACE, 'uid=' + want.uid].join(String.fromCharCode(10)) + String.fromCharCode(10);
+  const file = dir + '/layout';
+  let fd = -1;
+  try {
+    try {
+      fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    } catch (e) {
+      if (!e || e.code !== 'ENOENT') return 'layout';
+    }
+    if (fd >= 0) {
+      const st = fs.fstatSync(fd);
+      if (!st.isFile() || st.uid !== want.uid || (st.mode & 0o022) !== 0 || st.size > 4096) return 'layout';
+      return fs.readFileSync(fd, 'utf8') === text ? null : 'layout';
+    }
+    fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o644);
+    if (OWNER) fs.fchownSync(fd, want.uid, want.gid);
+    fs.writeSync(fd, text);
+    return null;
+  } catch (e) {
+    return 'layout';
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch (e) {
+        fd = -1;
+      }
+    }
+  }
+}
+
+function cargoSplitReason(st) {
+  const cache = DIRS.cache;
+  const home = path.dirname(cache);
+  if (!/^[/][A-Za-z0-9._/-]+$/.test(cache) || typeof process.getuid !== 'function') return 'other';
+  if (st.binds.indexOf(ROOT + cache) < 0) return 'no_mount';
+  // The bind followed whatever the restored disk held at data/cache: only a real directory on the volume's own filesystem is ours.
+  for (const p of [MOUNT + '/data', MOUNT + '/data/cache']) {
+    const l = fs.lstatSync(p);
+    if (!l.isDirectory() || l.isSymbolicLink()) return 'no_mount';
+  }
+  if (fs.statSync(ROOT + cache).dev !== fs.statSync(MOUNT).dev) return 'no_mount';
+  for (const name of CARGO_VARS) if (E[name] !== undefined) return 'settings';
+  const want = OWNER ? { uid: Number(OWNER.ids.split(':')[0]), gid: Number(OWNER.ids.split(':')[1]) } : { uid: process.getuid(), gid: process.getgid() };
+  if (!cleanAbs(E.GITHUB_ENV)) return 'github_env';
+  let fd = -1;
+  try {
+    fd = fs.openSync(E.GITHUB_ENV, fs.constants.O_RDWR | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW);
+    if (!fs.fstatSync(fd).isFile()) return 'github_env';
+    const text = fs.readFileSync(fd, 'utf8');
+    if (new RegExp('^(' + CARGO_VARS.join('|') + ')(=|<<)', 'm').test(text)) return 'settings';
+    if (!cargoConfigClean(home)) return 'config';
+    const bin = cargoBinary(home);
+    if (!bin) return 'no_cargo';
+    if (!cargoVersionOk(bin, home)) return 'old_cargo';
+    const base = fs.statSync(ROOT + cache);
+    if (base.uid !== want.uid || (base.mode & 0o700) !== 0o700) return 'cache_dir';
+    const room = fs.statfsSync(fs.realpathSync.native(ROOT + cache));
+    if (Number(room.bavail) * Number(room.bsize) < CARGO_MIN_FREE) return 'low_space';
+    const dir = cargoDirectory(cache, want);
+    if (!dir || !cargoTreeSound(dir, want)) return 'cache_dir';
+    const layout = cargoLayout(dir, home, want);
+    if (layout) return layout;
+    const line = 'CARGO_BUILD_BUILD_DIR=' + cache + '/' + "cir/cargo-v1" + '/' + "{workspace-path-hash}" + String.fromCharCode(10);
+    const lead = text.length > 0 && !text.endsWith(String.fromCharCode(10)) ? String.fromCharCode(10) : '';
+    fs.writeSync(fd, lead + line);
+    return null;
+  } catch (e) {
+    return 'other';
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch (e) {
+        fd = -1;
+      }
+    }
+  }
+}
+
+function cargoSplit(st) {
+  let reason = 'other';
+  try {
+    reason = cargoSplitReason(st);
+  } catch (e) {
+    reason = 'other';
+  }
+  console.log(reason ? 'ci-router: cargo build dir not set (' + reason + ')' : 'ci-router: cargo build dir set (' + PROFILE_CARGO_SPLIT + ')');
 }
 
 const START_MS = num('CI_ROUTER_VOLUME_START_MS', 45000);
@@ -2453,6 +2742,7 @@ async function mountAll(boot, st, claims) {
   st.writable = un.writable;
   st.mirror = un.mirror;
   st.maxBytes = un.maxBytes || 0;
+  st.profile = un.profile || '';
   saveState(st);
 
   const opened =
@@ -2498,7 +2788,7 @@ async function mountAll(boot, st, claims) {
 }
 
 async function main() {
-  const st = { ok: false, kind: '', writable: false, mapped: false, mounted: false, archive: false, extracted: false, fscrypt: null, maxBytes: 0, mirror: '', seeded: false, binds: [], docker: { wasActive: false, stopped: false, bound: false } };
+  const st = { ok: false, kind: '', writable: false, mapped: false, mounted: false, archive: false, extracted: false, fscrypt: null, maxBytes: 0, profile: '', mirror: '', seeded: false, binds: [], docker: { wasActive: false, stopped: false, bound: false } };
   let boot;
   try {
     mkdir(STATE_DIR);
@@ -2544,6 +2834,7 @@ async function main() {
   saveState(st);
   console.log('ci-router: volume mounted' + (st.seeded ? ' (workspace seeded)' : ''));
   await report(boot, { phase: 'mounted', seeded: st.seeded, ms: Date.now() - T0 });
+  if (st.profile === PROFILE_CARGO_SPLIT) cargoSplit(st);
 }
 
 if (process.argv[3] === 'restart-dockerd') {

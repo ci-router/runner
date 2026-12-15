@@ -2,14 +2,46 @@
 # ci-router-cache-firewall apply|verify (D19, docs/architecture.md "Exposure").
 # The host rule that drops traffic to the cache worker's port unless it arrives on loopback or a
 # Docker bridge. Installed and read back before the worker starts; a host where it cannot be
-# verified keeps GitHub's cache. IPv4 is required; IPv6 only where ip6tables exists. Not root: sudo -n.
+# verified keeps GitHub's cache. IPv4 is required; IPv6 where ip6tables exists (see v6_tool). Not root: sudo -n.
 PORT="${CI_ROUTER_CACHE_PORT:-47391}"
 CHAIN=CI_ROUTER_CACHE
 as_root() { if [ "$(id -u)" = 0 ]; then "$@"; else sudo -n "$@"; fi; }
+# IPv6: ip6tables, else ip6tables-legacy (a kernel built without nf_tables IPv6, as on briq, has the nft-backed binary but
+# only the legacy tables work). A host whose ip6tables binaries exist but cannot hold the chain is refused while it has an
+# IPv6 address other than loopback or while that cannot be told (an unreadable if_inet6), so a rule that cannot be read back never
+# leaves v6 open; v6 is skipped only when IPv6 is known to be absent or loopback-only.
+v6_inactive() {
+  f="${CI_ROUTER_IF_INET6:-/proc/net/if_inet6}"
+  if [ -e "$f" ]; then
+    [ -r "$f" ] || return 1
+    grep -qv ' lo$' "$f"
+    [ $? = 1 ]
+  else
+    [ -e /proc/net/dev ]
+  fi
+}
+v6_tool() {
+  found=
+  for t in ip6tables ip6tables-legacy; do
+    command -v "$t" >/dev/null 2>&1 || continue
+    found=1
+    if [ "$1" = apply ]; then
+      as_root "$t" -w -N "$CHAIN" 2>/dev/null || as_root "$t" -w -S "$CHAIN" >/dev/null 2>&1 || continue
+    else
+      as_root "$t" -w -S "$CHAIN" >/dev/null 2>&1 || continue
+    fi
+    echo "$t"
+    return 0
+  done
+  [ -z "$found" ] && return 0
+  v6_inactive
+}
 tools() {
   command -v iptables >/dev/null 2>&1 || return 1
   echo iptables
-  if command -v ip6tables >/dev/null 2>&1; then echo ip6tables; fi
+  v6=$(v6_tool "$1") || return 1
+  [ -n "$v6" ] && echo "$v6"
+  return 0
 }
 apply() {
   t=$1
@@ -28,7 +60,7 @@ verify() {
   printf '%s\n' "$rules" | grep -q -e '-i lo -j RETURN' || return 1
   printf '%s\n' "$rules" | grep -q -e "-A $CHAIN -j DROP" || return 1
 }
-list=$(tools) || exit 1
+list=$(tools "$1") || exit 1
 case "$1" in
   apply) for t in $list; do apply "$t" || exit 1; done ;;
   verify) for t in $list; do verify "$t" || exit 1; done ;;

@@ -2048,6 +2048,29 @@ function cargoSplit(st) {
   console.log(reason ? 'ci-router: cargo build dir not set (' + reason + ')' : 'ci-router: cargo build dir set (' + PROFILE_CARGO_SPLIT + ')');
 }
 
+const NX_INDEX_MS = num('CI_ROUTER_VOLUME_NX_INDEX_MS', 3000);
+const NX_INDEX_ENTRIES = num('CI_ROUTER_VOLUME_NX_INDEX_ENTRIES', 150000);
+const NX_CHILD = "'use strict';\nconst fs = require('fs');\nconst path = require('path');\nconst ROOT = process.env.CI_ROUTER_VOLUME_ROOT || '';\nconst MOUNT = process.argv[1];\nconst WRITABLE = process.argv[2] === 'w';\nconst MAX_ENTRIES = Number(process.argv[3]);\nconst STOP = Date.now() + Number(process.argv[4]);\nconst MAX_ROWS = 200000;\nconst MAX_DB_BYTES = 512 * 1024 * 1024;\nconst MAX_WORKSPACES = 8;\nconst MAX_WRITERS = 8;\nconst DB_FILE = /^[0-9a-f]{32}[.]db$/;\nconst HASH = /^[0-9A-Za-z]{1,128}$/;\nconst SKIP = { node_modules: true, '.git': true };\nconst COLUMNS = ['hash', 'code', 'created_at', 'accessed_at'];\nconst say = (line) => console.log('ci-router: nx index ' + line);\nconst lstat = (p) => fs.lstatSync(p, { throwIfNoEntry: false });\nconst timeUp = () => Date.now() > STOP;\n\n// What Nx's native machine_uid reads on Linux: the dbus file, else /etc/machine-id, trimmed. Only a lower-case 32 hex id\n// is a name this step writes.\nfunction machineId() {\n  for (const file of ['/var/lib/dbus/machine-id', '/etc/machine-id']) {\n    let id;\n    try {\n      id = fs.readFileSync(ROOT + file, 'utf8').trim();\n    } catch (e) {\n      continue;\n    }\n    return DB_FILE.test(id + '.db') ? id : '';\n  }\n  return '';\n}\n\nfunction readWriters(file) {\n  const st = lstat(file);\n  if (!st || !st.isFile() || st.size > 1024) return [];\n  return fs.readFileSync(file, 'utf8').split('\\n').filter((l) => /^[0-9a-f]{32}$/.test(l)).slice(-MAX_WRITERS);\n}\n\nfunction writeWriters(file, ids) {\n  const tmp = file + '.tmp';\n  fs.rmSync(tmp, { force: true });\n  fs.writeFileSync(tmp, ids.join('\\n') + '\\n', { flag: 'wx', mode: 0o644 });\n  fs.renameSync(tmp, file);\n}\n\n// Breadth first over real directories only (a link is never followed), bounded by entries, count and time.\nfunction dataDirs(root) {\n  const found = [];\n  const queue = [root];\n  let seen = 0;\n  while (queue.length > 0) {\n    const cur = queue.shift();\n    const entries = fs.readdirSync(cur, { withFileTypes: true });\n    for (const entry of entries) {\n      if (++seen > MAX_ENTRIES || timeUp()) return { found, complete: false };\n      if (!entry.isDirectory() || SKIP[entry.name] === true) continue;\n      const full = path.join(cur, entry.name);\n      if (entry.name === 'workspace-data') {\n        if (found.length >= MAX_WORKSPACES) return { found, complete: false };\n        found.push(full);\n      } else queue.push(full);\n    }\n  }\n  return { found, complete: true };\n}\n\n// The row count of a clean Nx index (a hot journal or WAL, a foreign or damaged file, another schema and a row without\n// its task directory are null), read without writing to it.\nfunction rowCount(Database, file, cache) {\n  const st = lstat(file);\n  if (!st || !st.isFile() || st.size > MAX_DB_BYTES) return null;\n  const wal = lstat(file + '-wal');\n  if ((wal && wal.size > 0) || lstat(file + '-journal')) return null;\n  const uri = 'file:' + file.replace(/%/g, '%25').replace(/[?#]/g, (c) => (c === '?' ? '%3f' : '%23')) + '?mode=ro&immutable=1';\n  const db = new Database(uri, { readOnly: true });\n  try {\n    const meta = db.prepare(\"SELECT value FROM metadata WHERE key = 'NX_VERSION'\").get();\n    if (!meta || typeof meta.value !== 'string') return null;\n    const columns = db.prepare('PRAGMA table_info(cache_outputs)').all().map((c) => c.name);\n    if (columns.length === 0) return 0;\n    if (!COLUMNS.every((c) => columns.indexOf(c) >= 0)) return null;\n    let n = 0;\n    for (const row of db.prepare('SELECT hash FROM cache_outputs').iterate()) {\n      if (++n > MAX_ROWS || n % 1000 === 0 && timeUp()) return null;\n      if (typeof row.hash !== 'string' || !HASH.test(row.hash)) return null;\n      const dir = lstat(path.join(cache, row.hash));\n      if (!dir || !dir.isDirectory()) return null;\n    }\n    return n;\n  } finally {\n    db.close();\n  }\n}\n\nfunction sidecars(base) {\n  return ['', '-wal', '-shm', '-journal'].some((s) => lstat(base + s));\n}\n\nfunction moveIndex(dir, id, writers, Database) {\n  const names = fs.readdirSync(dir).filter((n) => DB_FILE.test(n));\n  if (names.length === 0 || names.indexOf(id + '.db') >= 0) return null;\n  const mine = writers.slice().reverse().map((w) => w + '.db').filter((n) => names.indexOf(n) >= 0).slice(0, 4);\n  if (mine.length === 0) return 'unrecorded';\n  const cache = path.join(path.dirname(dir), 'cache');\n  const cacheStat = lstat(cache);\n  if (!cacheStat || !cacheStat.isDirectory()) return 'no_cache';\n  if (!Database) return 'no_sqlite';\n  let best = null;\n  let bestRows = 0;\n  for (const name of mine) {\n    const file = path.join(dir, name);\n    let rows = null;\n    try {\n      rows = rowCount(Database, file, cache);\n    } catch (e) {\n      rows = null;\n    }\n    if (rows !== null && rows > bestRows) {\n      best = file;\n      bestRows = rows;\n    }\n  }\n  if (!best) return 'unusable';\n  const dest = path.join(dir, id + '.db');\n  if (sidecars(dest)) return 'unusable';\n  fs.renameSync(best, dest);\n  return '';\n}\n\nfunction main() {\n  const id = machineId();\n  const mount = lstat(MOUNT);\n  if (!id || !mount || !mount.isDirectory()) return;\n  const data = lstat(path.join(MOUNT, 'data'));\n  const root = path.join(MOUNT, 'data', 'cache');\n  const cacheRoot = lstat(root);\n  if (!data || !data.isDirectory() || data.dev !== mount.dev || !cacheRoot || !cacheRoot.isDirectory() || cacheRoot.dev !== mount.dev) return;\n  const marker = path.join(MOUNT, \".ci-router-nx-writers\");\n  const writers = readWriters(marker);\n  let Database = null;\n  try {\n    Database = require('node:sqlite').DatabaseSync;\n  } catch (e) {\n    Database = null;\n  }\n  if (WRITABLE && writers.indexOf(id) < 0) {\n    try {\n      writeWriters(marker, writers.concat([id]).slice(-MAX_WRITERS));\n    } catch (e) {\n      say('not moved (other)');\n      return;\n    }\n  }\n  const scan = dataDirs(root);\n  for (const dir of scan.found) {\n    let reason = 'other';\n    try {\n      reason = moveIndex(dir, id, writers, Database);\n    } catch (e) {\n      reason = 'other';\n    }\n    if (reason !== null) say(reason ? 'not moved (' + reason + ')' : 'moved to this machine id');\n  }\n  if (!scan.complete) say('scan stopped (limit)');\n}\n\ntry {\n  main();\n} catch (e) {\n  say('not moved (other)');\n}\n";
+
+function nxIndex(st) {
+  const ms = Math.min(NX_INDEX_MS, left());
+  if (!(ms > 500)) return;
+  const r = childProcess.spawnSync(process.execPath, ['--no-warnings', '--max-old-space-size=192', '-e', NX_CHILD, MOUNT, st.writable ? 'w' : 'r', String(NX_INDEX_ENTRIES), String(ms)], {
+    encoding: 'utf8',
+    timeout: ms + 500,
+    killSignal: 'SIGKILL',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 65536,
+  });
+  if (r.error) {
+    console.log('ci-router: nx index not moved (timeout)');
+    return;
+  }
+  for (const line of String(r.stdout || '').split(String.fromCharCode(10))) {
+    if (/^ci-router: nx index (moved to this machine id|not moved [(][a-z_]+[)]|scan stopped [(]limit[)])$/.test(line)) console.log(line);
+  }
+}
+
 const START_MS = num('CI_ROUTER_VOLUME_START_MS', 45000);
 const ARCHIVE_START_MS = num('CI_ROUTER_VOLUME_START_MS', 105000);
 
@@ -2308,6 +2331,14 @@ async function mountAll(boot, st, claims) {
 
   for (const name of Object.keys(DIRS)) {
     if (!bindDir(st, path.join(MOUNT, 'data', name), ROOT + DIRS[name], un.fresh, 'tree')) return 'bind_failed';
+  }
+
+  if (boot.kind !== 'fscrypt') {
+    try {
+      nxIndex(st);
+    } catch (e) {
+      console.log('ci-router: nx index not moved (other)');
+    }
   }
 
   if (lookPath('docker')) {

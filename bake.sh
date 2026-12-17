@@ -247,6 +247,9 @@ fi
 # ICU is required here even if the environment asks for invariant globalization.
 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=0 ./bin/Runner.Listener --version >/dev/null
 gh --version >/dev/null
+BAKE_MISSING=
+for t in aws curl dig gcc gh git jq make node python3 tar unzip xz yq zip zstd; do command -v "$t" >/dev/null 2>&1 || BAKE_MISSING="$BAKE_MISSING $t"; done
+if [ -n "$BAKE_MISSING" ]; then echo "bake: toolset parity: missing:$BAKE_MISSING" >&2; exit 1; fi
 # Keep Alpine Node runtimes for JavaScript actions in Alpine job containers; drop only package lists.
 rm -rf /var/lib/apt/lists/* /var/cache/apt/*
 # Last: the marker says the steps above all finished.

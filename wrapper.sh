@@ -1308,23 +1308,49 @@ function restoreDockerStore(pinned) {
 }
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-// A dockerd that exited but was not reaped still matches pgrep: a non-root runner is exec'd under runuser, which waits
+// A dockerd that exited but was not reaped still has a /proc entry: a non-root runner is exec'd under runuser, which waits
 // only for its own child, so the dockerd the bootstrap started in the background stays a zombie after the stop. A zombie
-// is not running; a pid whose state cannot be read counts as running.
+// is not running, and neither is a pid that is gone; a pid whose state cannot be read counts as running.
 function zombie(pid) {
   try {
     const stat = fs.readFileSync(ROOT + '/proc/' + pid + '/stat', 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
   } catch (e) {
-    return false;
+    return Boolean(e) && e.code === 'ENOENT';
   }
 }
-const dockerdRunning = () => {
-  const r = run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true });
-  if (!r.ok) return false;
-  const pids = r.out.split('\n').map((s) => s.trim()).filter((s) => /^[0-9]+$/.test(s));
-  return pids.length === 0 || pids.some((pid) => !zombie(pid));
-};
+// The state of the daemon, read from /proc (no procps needed): 'running' when a process whose comm is dockerd is not a
+// zombie, 'absent' when none is, 'unknown' when /proc or a comm cannot be read. Nothing treats unknown as absent or as
+// something to signal or restart: the docker step fails first.
+function dockerdState() {
+  try {
+    let running = false;
+    for (const n of fs.readdirSync(ROOT + '/proc')) {
+      if (!/^[0-9]+$/.test(n)) continue;
+      let comm;
+      try {
+        comm = fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim();
+      } catch (e) {
+        if (e && e.code === 'ENOENT') continue;
+        return 'unknown';
+      }
+      if (comm === 'dockerd' && !zombie(n)) running = true;
+    }
+    return running ? 'running' : 'absent';
+  } catch (e) {
+    return 'unknown';
+  }
+}
+const dockerdRunning = () => dockerdState() !== 'absent';
+function dockerdPid() {
+  try {
+    for (const n of fs.readdirSync(ROOT + '/proc'))
+      if (/^[0-9]+$/.test(n) && fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim() === 'dockerd') return n;
+  } catch (e) {
+    return '';
+  }
+  return '';
+}
 // A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
 // runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
 // and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
@@ -1341,7 +1367,7 @@ function captureDockerd() {
     dockerdAsFound = null;
   }
   try {
-    const pid = (run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).out.split('\n')[0] || '').trim();
+    const pid = dockerdPid();
     if (!/^[0-9]+$/.test(pid)) return;
     const argv = fs.readFileSync(ROOT + '/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
     if (argv.length === 0 || !DOCKERD_BIN.test(argv[0])) return;
@@ -1370,12 +1396,16 @@ function foundDockerd() {
   }
 }
 function plainDockerStop() {
-  if (!dockerdRunning()) return true;
+  const found = dockerdState();
+  if (found === 'absent') return true;
+  if (found === 'unknown') return false;
   captureDockerd();
   run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
   const until = Date.now() + 20000;
   while (Date.now() < until) {
-    if (!dockerdRunning()) return true;
+    const now = dockerdState();
+    if (now === 'absent') return true;
+    if (now === 'unknown') return false;
     pause(200);
   }
   return false;
@@ -1405,15 +1435,20 @@ function plainDockerStart() {
 // A guest may run Docker without both systemd units (no docker.socket, or no unit at all): systemctl stop of a unit that
 // is not loaded exits non-zero though nothing needs stopping. Stop what is loaded, then require that no dockerd runs.
 function systemdDockerStop() {
-  if (run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok) return true;
-  const loaded = ['docker.socket', 'docker.service'].filter(
+  // Lizard (the provider's boot installs it): the unit that runs the wrapper's dockerd. It is named apart from docker.service
+  // so a Docker package installed later keeps its own unit.
+  const units = ['docker.socket', 'docker.service'];
+  if (fs.existsSync(ROOT + '/etc/systemd/system/lizard-dockerd.service')) units.push('lizard-dockerd.service');
+  if (run('systemctl', ['stop'].concat(units), { timeout: 20000, force: true }).ok) return true;
+  const loaded = units.filter(
     (unit) => run('systemctl', ['show', '-p', 'LoadState', '--value', unit], { timeout: 10000, force: true }).out.trim() === 'loaded',
   );
   if (loaded.length > 0 && !run('systemctl', ['stop'].concat(loaded), { timeout: 20000, force: true }).ok) return false;
   return !dockerdRunning();
 }
 const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : systemdDockerStop());
-const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
+// The units that were active when the mount began are the ones started again (Lizard's lizard-dockerd.service when that ran).
+const dockerStart = (units) => (PLAIN_DOCKER ? plainDockerStart() : (units && units.length ? units : ['docker.service']).every((u) => run('systemctl', ['start', u], { timeout: 20000, force: true }).ok));
 
 async function unmount(p) {
   for (let i = 0; i < 3; i++) {
@@ -1445,7 +1480,7 @@ async function teardown(st, restartDocker) {
     st.docker.pinned = null;
   }
   if (st.docker.stopped && restartDocker && st.docker.wasActive) {
-    if (dockerStart()) st.docker.stopped = false;
+    if (dockerStart(st.docker.units)) st.docker.stopped = false;
     else note('docker_failed');
   }
   if (st.mounted) {
@@ -2342,7 +2377,11 @@ async function mountAll(boot, st, claims) {
   }
 
   if (lookPath('docker')) {
-    st.docker.wasActive = PLAIN_DOCKER ? dockerdRunning() : run('systemctl', ['is-active', '--quiet', 'docker.service'], { timeout: 10000 }).ok;
+    // An unreadable daemon state stops the step before anything is stopped, signalled, bound or restarted.
+    if (dockerdState() === 'unknown') return 'docker_failed';
+    const active = (unit) => run('systemctl', ['is-active', '--quiet', unit], { timeout: 10000 }).ok;
+    st.docker.units = PLAIN_DOCKER ? [] : ['docker.service', 'lizard-dockerd.service'].filter((u) => (u === 'docker.service' || fs.existsSync(ROOT + '/etc/systemd/system/' + u)) && active(u));
+    st.docker.wasActive = PLAIN_DOCKER ? dockerdRunning() : st.docker.units.length > 0;
     st.docker.stopped = true;
     saveState(st);
     if (!dockerStop()) return 'docker_failed';
@@ -2351,7 +2390,7 @@ async function mountAll(boot, st, claims) {
     saveState(st);
     st.docker.pinned = pinDockerStore();
     saveState(st);
-    if (st.docker.wasActive && !dockerStart()) return 'docker_failed';
+    if (st.docker.wasActive && !dockerStart(st.docker.units)) return 'docker_failed';
     st.docker.stopped = false;
     saveState(st);
   }
@@ -2597,23 +2636,49 @@ function restoreDockerStore(pinned) {
 }
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-// A dockerd that exited but was not reaped still matches pgrep: a non-root runner is exec'd under runuser, which waits
+// A dockerd that exited but was not reaped still has a /proc entry: a non-root runner is exec'd under runuser, which waits
 // only for its own child, so the dockerd the bootstrap started in the background stays a zombie after the stop. A zombie
-// is not running; a pid whose state cannot be read counts as running.
+// is not running, and neither is a pid that is gone; a pid whose state cannot be read counts as running.
 function zombie(pid) {
   try {
     const stat = fs.readFileSync(ROOT + '/proc/' + pid + '/stat', 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
   } catch (e) {
-    return false;
+    return Boolean(e) && e.code === 'ENOENT';
   }
 }
-const dockerdRunning = () => {
-  const r = run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true });
-  if (!r.ok) return false;
-  const pids = r.out.split('\n').map((s) => s.trim()).filter((s) => /^[0-9]+$/.test(s));
-  return pids.length === 0 || pids.some((pid) => !zombie(pid));
-};
+// The state of the daemon, read from /proc (no procps needed): 'running' when a process whose comm is dockerd is not a
+// zombie, 'absent' when none is, 'unknown' when /proc or a comm cannot be read. Nothing treats unknown as absent or as
+// something to signal or restart: the docker step fails first.
+function dockerdState() {
+  try {
+    let running = false;
+    for (const n of fs.readdirSync(ROOT + '/proc')) {
+      if (!/^[0-9]+$/.test(n)) continue;
+      let comm;
+      try {
+        comm = fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim();
+      } catch (e) {
+        if (e && e.code === 'ENOENT') continue;
+        return 'unknown';
+      }
+      if (comm === 'dockerd' && !zombie(n)) running = true;
+    }
+    return running ? 'running' : 'absent';
+  } catch (e) {
+    return 'unknown';
+  }
+}
+const dockerdRunning = () => dockerdState() !== 'absent';
+function dockerdPid() {
+  try {
+    for (const n of fs.readdirSync(ROOT + '/proc'))
+      if (/^[0-9]+$/.test(n) && fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim() === 'dockerd') return n;
+  } catch (e) {
+    return '';
+  }
+  return '';
+}
 // A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
 // runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
 // and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
@@ -2630,7 +2695,7 @@ function captureDockerd() {
     dockerdAsFound = null;
   }
   try {
-    const pid = (run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).out.split('\n')[0] || '').trim();
+    const pid = dockerdPid();
     if (!/^[0-9]+$/.test(pid)) return;
     const argv = fs.readFileSync(ROOT + '/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
     if (argv.length === 0 || !DOCKERD_BIN.test(argv[0])) return;
@@ -2659,12 +2724,16 @@ function foundDockerd() {
   }
 }
 function plainDockerStop() {
-  if (!dockerdRunning()) return true;
+  const found = dockerdState();
+  if (found === 'absent') return true;
+  if (found === 'unknown') return false;
   captureDockerd();
   run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
   const until = Date.now() + 20000;
   while (Date.now() < until) {
-    if (!dockerdRunning()) return true;
+    const now = dockerdState();
+    if (now === 'absent') return true;
+    if (now === 'unknown') return false;
     pause(200);
   }
   return false;
@@ -2694,15 +2763,20 @@ function plainDockerStart() {
 // A guest may run Docker without both systemd units (no docker.socket, or no unit at all): systemctl stop of a unit that
 // is not loaded exits non-zero though nothing needs stopping. Stop what is loaded, then require that no dockerd runs.
 function systemdDockerStop() {
-  if (run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok) return true;
-  const loaded = ['docker.socket', 'docker.service'].filter(
+  // Lizard (the provider's boot installs it): the unit that runs the wrapper's dockerd. It is named apart from docker.service
+  // so a Docker package installed later keeps its own unit.
+  const units = ['docker.socket', 'docker.service'];
+  if (fs.existsSync(ROOT + '/etc/systemd/system/lizard-dockerd.service')) units.push('lizard-dockerd.service');
+  if (run('systemctl', ['stop'].concat(units), { timeout: 20000, force: true }).ok) return true;
+  const loaded = units.filter(
     (unit) => run('systemctl', ['show', '-p', 'LoadState', '--value', unit], { timeout: 10000, force: true }).out.trim() === 'loaded',
   );
   if (loaded.length > 0 && !run('systemctl', ['stop'].concat(loaded), { timeout: 20000, force: true }).ok) return false;
   return !dockerdRunning();
 }
 const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : systemdDockerStop());
-const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
+// The units that were active when the mount began are the ones started again (Lizard's lizard-dockerd.service when that ran).
+const dockerStart = (units) => (PLAIN_DOCKER ? plainDockerStart() : (units && units.length ? units : ['docker.service']).every((u) => run('systemctl', ['start', u], { timeout: 20000, force: true }).ok));
 
 async function unmount(p) {
   for (let i = 0; i < 3; i++) {
@@ -2734,7 +2808,7 @@ async function teardown(st, restartDocker) {
     st.docker.pinned = null;
   }
   if (st.docker.stopped && restartDocker && st.docker.wasActive) {
-    if (dockerStart()) st.docker.stopped = false;
+    if (dockerStart(st.docker.units)) st.docker.stopped = false;
     else note('docker_failed');
   }
   if (st.mounted) {
@@ -3068,23 +3142,49 @@ function restoreDockerStore(pinned) {
 }
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-// A dockerd that exited but was not reaped still matches pgrep: a non-root runner is exec'd under runuser, which waits
+// A dockerd that exited but was not reaped still has a /proc entry: a non-root runner is exec'd under runuser, which waits
 // only for its own child, so the dockerd the bootstrap started in the background stays a zombie after the stop. A zombie
-// is not running; a pid whose state cannot be read counts as running.
+// is not running, and neither is a pid that is gone; a pid whose state cannot be read counts as running.
 function zombie(pid) {
   try {
     const stat = fs.readFileSync(ROOT + '/proc/' + pid + '/stat', 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
   } catch (e) {
-    return false;
+    return Boolean(e) && e.code === 'ENOENT';
   }
 }
-const dockerdRunning = () => {
-  const r = run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true });
-  if (!r.ok) return false;
-  const pids = r.out.split('\n').map((s) => s.trim()).filter((s) => /^[0-9]+$/.test(s));
-  return pids.length === 0 || pids.some((pid) => !zombie(pid));
-};
+// The state of the daemon, read from /proc (no procps needed): 'running' when a process whose comm is dockerd is not a
+// zombie, 'absent' when none is, 'unknown' when /proc or a comm cannot be read. Nothing treats unknown as absent or as
+// something to signal or restart: the docker step fails first.
+function dockerdState() {
+  try {
+    let running = false;
+    for (const n of fs.readdirSync(ROOT + '/proc')) {
+      if (!/^[0-9]+$/.test(n)) continue;
+      let comm;
+      try {
+        comm = fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim();
+      } catch (e) {
+        if (e && e.code === 'ENOENT') continue;
+        return 'unknown';
+      }
+      if (comm === 'dockerd' && !zombie(n)) running = true;
+    }
+    return running ? 'running' : 'absent';
+  } catch (e) {
+    return 'unknown';
+  }
+}
+const dockerdRunning = () => dockerdState() !== 'absent';
+function dockerdPid() {
+  try {
+    for (const n of fs.readdirSync(ROOT + '/proc'))
+      if (/^[0-9]+$/.test(n) && fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim() === 'dockerd') return n;
+  } catch (e) {
+    return '';
+  }
+  return '';
+}
 // A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
 // runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
 // and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
@@ -3101,7 +3201,7 @@ function captureDockerd() {
     dockerdAsFound = null;
   }
   try {
-    const pid = (run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).out.split('\n')[0] || '').trim();
+    const pid = dockerdPid();
     if (!/^[0-9]+$/.test(pid)) return;
     const argv = fs.readFileSync(ROOT + '/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
     if (argv.length === 0 || !DOCKERD_BIN.test(argv[0])) return;
@@ -3130,12 +3230,16 @@ function foundDockerd() {
   }
 }
 function plainDockerStop() {
-  if (!dockerdRunning()) return true;
+  const found = dockerdState();
+  if (found === 'absent') return true;
+  if (found === 'unknown') return false;
   captureDockerd();
   run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
   const until = Date.now() + 20000;
   while (Date.now() < until) {
-    if (!dockerdRunning()) return true;
+    const now = dockerdState();
+    if (now === 'absent') return true;
+    if (now === 'unknown') return false;
     pause(200);
   }
   return false;
@@ -3165,15 +3269,20 @@ function plainDockerStart() {
 // A guest may run Docker without both systemd units (no docker.socket, or no unit at all): systemctl stop of a unit that
 // is not loaded exits non-zero though nothing needs stopping. Stop what is loaded, then require that no dockerd runs.
 function systemdDockerStop() {
-  if (run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok) return true;
-  const loaded = ['docker.socket', 'docker.service'].filter(
+  // Lizard (the provider's boot installs it): the unit that runs the wrapper's dockerd. It is named apart from docker.service
+  // so a Docker package installed later keeps its own unit.
+  const units = ['docker.socket', 'docker.service'];
+  if (fs.existsSync(ROOT + '/etc/systemd/system/lizard-dockerd.service')) units.push('lizard-dockerd.service');
+  if (run('systemctl', ['stop'].concat(units), { timeout: 20000, force: true }).ok) return true;
+  const loaded = units.filter(
     (unit) => run('systemctl', ['show', '-p', 'LoadState', '--value', unit], { timeout: 10000, force: true }).out.trim() === 'loaded',
   );
   if (loaded.length > 0 && !run('systemctl', ['stop'].concat(loaded), { timeout: 20000, force: true }).ok) return false;
   return !dockerdRunning();
 }
 const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : systemdDockerStop());
-const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
+// The units that were active when the mount began are the ones started again (Lizard's lizard-dockerd.service when that ran).
+const dockerStart = (units) => (PLAIN_DOCKER ? plainDockerStart() : (units && units.length ? units : ['docker.service']).every((u) => run('systemctl', ['start', u], { timeout: 20000, force: true }).ok));
 
 async function unmount(p) {
   for (let i = 0; i < 3; i++) {
@@ -3205,7 +3314,7 @@ async function teardown(st, restartDocker) {
     st.docker.pinned = null;
   }
   if (st.docker.stopped && restartDocker && st.docker.wasActive) {
-    if (dockerStart()) st.docker.stopped = false;
+    if (dockerStart(st.docker.units)) st.docker.stopped = false;
     else note('docker_failed');
   }
   if (st.mounted) {
@@ -3612,6 +3721,8 @@ N="$D/externals/node24/bin/node"
 if [ -x "$N" ]; then
   DOCKER_WAS=0
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet docker.service 2>/dev/null; then DOCKER_WAS=1; fi
+  LIZ_WAS=0
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet lizard-dockerd.service 2>/dev/null; then LIZ_WAS=1; fi
   if [ "$DOCKER_WAS" = 0 ] && { ! command -v systemctl >/dev/null 2>&1 || [ ! -e /run/systemd/system ]; } && pgrep -x dockerd >/dev/null 2>&1; then DOCKER_WAS=2; fi
   if command -v timeout >/dev/null 2>&1; then
     timeout -k 2 150 "$N" "$D/ci-router-volume-start.cjs" "$D/ci-router-volume" </dev/null
@@ -3620,6 +3731,9 @@ if [ -x "$N" ]; then
   fi
   if [ "$DOCKER_WAS" = 1 ] && ! systemctl is-active --quiet docker.service 2>/dev/null; then
     systemctl start docker.service >/dev/null 2>&1 || true
+  fi
+  if [ "$LIZ_WAS" = 1 ] && ! systemctl is-active --quiet lizard-dockerd.service 2>/dev/null; then
+    systemctl start lizard-dockerd.service >/dev/null 2>&1 || true
   fi
   if [ "$DOCKER_WAS" = 2 ] && ! pgrep -x dockerd >/dev/null 2>&1; then
     ( unset RUNNER_TRACKING_ID; "$N" "$D/ci-router-volume-start.cjs" "$D/ci-router-volume" restart-dockerd </dev/null >/dev/null 2>&1 & ) || true

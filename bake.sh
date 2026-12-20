@@ -230,6 +230,10 @@ printf 'RUSTUP_HOME=/opt/rustup\nCARGO_HOME=/opt/cargo\n' >> /etc/environment
 rustc --version >/dev/null
 cargo --version >/dev/null
 rustup --version >/dev/null 2>&1
+echo 'man-db man-db/auto-update boolean false' | debconf-set-selections
+rm -f /var/lib/man-db/auto-update
+mkdir -p /etc/sysctl.d
+printf '%s\n' 'fs.inotify.max_user_watches = 655360' 'fs.inotify.max_user_instances = 1280' > /etc/sysctl.d/60-ci-router-github-parity.conf
 # The pinned actions/runner, exactly as the bootstrap installs it.
 mkdir -p /opt/actions-runner /opt/ci-router && cd /opt/actions-runner
 curl -fsSL -o runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-linux-x64-2.339.0.tar.gz

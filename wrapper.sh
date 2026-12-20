@@ -7,6 +7,8 @@
 # fake 0 would read as "idle" and trigger a downsize. The CI_ROUTER_* overrides
 # below exist for tests only; production leaves them unset.
 set -u
+DW=${CI_ROUTER_DOCKER_WANTED_FILE:-/var/tmp/ci-router-docker-wanted}
+rm -f "$DW"
 # Kept in this shell only, so a step printing its environment does not send them to GitHub's logs.
 # This is log hygiene, not a barrier: the job is root here and can read the listener's command line.
 JIT=$JIT_CONFIG
@@ -4307,6 +4309,8 @@ NETTX=$(num "$(awk '
   }
   END { if (seen) printf "%.0f", s }' "$PROCFS/net/dev" 2>/dev/null)")
 
+DOCKER_WANTED=false
+[ -e "$DW" ] && DOCKER_WANTED=true
 # The commit and ref the job saw (GITHUB_SHA / GITHUB_REF), as the job-started hook wrote them. JOB-REPORTED,
 # never authoritative: a job step can overwrite the file. Only values of the exact expected shape are sent
 # (that is also what keeps the printf'd JSON below safe); anything else is null.
@@ -4419,8 +4423,8 @@ if(j!=""||m)printf "{\"markers\":{%s},\"workerExitCode\":%s,\"errors\":[%s]}",j,
 RUNNER_DIAG=$(runner_diag)
 case "$RUNNER_DIAG" in "{"*"}") ;; *) RUNNER_DIAG=null ;; esac
 
-BODY=$(printf '{"durationSec": %s, "cpuStealPct": %s, "memPeakPct": %s, "cpuAvgPct": %s, "cpuSatPct": %s, "cpuIowaitPct": %s, "diskPeakPct": %s, "oomKills": %s, "samples": %s, "exitCode": %s, "vcpus": %s, "memTotalMb": %s, "status": "%s", "vmUptimeAtStartSec": %s, "runnerUpSec": %s, "jobStartSec": %s, "jobEndSec": %s, "poweroffSec": %s, "netTxBytes": %s, "netRxBytes": %s, "testedSha": %s, "testedRef": %s, "probe": %s, "hostCpu": %s, "hostProbes": %s, "profileSamplesTaken": %s, "profileStop": %s, "runnerDiag": %s}' \
-  "$DURATION" "$STEAL" "$MEMP" "$CPUAVG" "$CPUSAT" "$CPUIOW" "$DISKP" "$OOMKILLS" "$SAMPLES" "$RC" "$VCPUS" "$MEMTOTAL" "$STATUS" "$UPSTART" "$RUNNERUP" "$JOBSTART" "$JOBEND" "$POWEROFFSEC" "$NETTX" "$NETRX" "$TESTED_SHA" "$TESTED_REF" "$PROBE_JSON" "$HOSTCPU" "$HOSTPROBES" "$PROFTAKEN" "$PROFSTOP" "$RUNNER_DIAG")
+BODY=$(printf '{"durationSec": %s, "cpuStealPct": %s, "memPeakPct": %s, "cpuAvgPct": %s, "cpuSatPct": %s, "cpuIowaitPct": %s, "diskPeakPct": %s, "oomKills": %s, "samples": %s, "exitCode": %s, "vcpus": %s, "memTotalMb": %s, "status": "%s", "vmUptimeAtStartSec": %s, "runnerUpSec": %s, "jobStartSec": %s, "jobEndSec": %s, "poweroffSec": %s, "netTxBytes": %s, "netRxBytes": %s, "testedSha": %s, "testedRef": %s, "probe": %s, "hostCpu": %s, "hostProbes": %s, "profileSamplesTaken": %s, "profileStop": %s, "dockerWanted": %s, "runnerDiag": %s}' \
+  "$DURATION" "$STEAL" "$MEMP" "$CPUAVG" "$CPUSAT" "$CPUIOW" "$DISKP" "$OOMKILLS" "$SAMPLES" "$RC" "$VCPUS" "$MEMTOTAL" "$STATUS" "$UPSTART" "$RUNNERUP" "$JOBSTART" "$JOBEND" "$POWEROFFSEC" "$NETTX" "$NETRX" "$TESTED_SHA" "$TESTED_REF" "$PROBE_JSON" "$HOSTCPU" "$HOSTPROBES" "$PROFTAKEN" "$PROFSTOP" "$DOCKER_WANTED" "$RUNNER_DIAG")
 
 curl -fsS -m 10 -X POST "$CIROUTER_TELEMETRY_URL" \
   -H "Authorization: Bearer $TELEMETRY_TOKEN" \

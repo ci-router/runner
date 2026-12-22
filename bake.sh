@@ -34,7 +34,7 @@ if [ -r /etc/os-release ]; then
       ) ;;
   esac
 fi
-apt_install --no-install-recommends curl ca-certificates xz-utils build-essential gh git-lfs jq unzip zip zstd groff-base less python3-cryptography python3-yaml bind9-dnsutils "${PLAYWRIGHT_CHROMIUM_PACKAGES[@]}" chrony
+apt_install --no-install-recommends curl ca-certificates xz-utils build-essential gh git-lfs jq pigz unzip zip zstd groff-base less python3-cryptography python3-yaml bind9-dnsutils "${PLAYWRIGHT_CHROMIUM_PACKAGES[@]}" chrony
 test "$(command -v dig)" = /usr/bin/dig
 dig -v >/dev/null 2>&1
 /usr/bin/python3 -BI -c 'import yaml; from cryptography import x509'
@@ -234,6 +234,9 @@ echo 'man-db man-db/auto-update boolean false' | debconf-set-selections
 rm -f /var/lib/man-db/auto-update
 mkdir -p /etc/sysctl.d
 printf '%s\n' 'fs.inotify.max_user_watches = 655360' 'fs.inotify.max_user_instances = 1280' > /etc/sysctl.d/60-ci-router-github-parity.conf
+[ -s /etc/pip.conf ] || printf '%s\n' '[install]' 'compile = no' > /etc/pip.conf
+git config --system --replace-all checkout.workers 4
+command -v unpigz >/dev/null
 # The pinned actions/runner, exactly as the bootstrap installs it.
 mkdir -p /opt/actions-runner /opt/ci-router && cd /opt/actions-runner
 curl -fsSL -o runner.tar.gz https://github.com/actions/runner/releases/download/v2.339.0/actions-runner-linux-x64-2.339.0.tar.gz

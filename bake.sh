@@ -32,6 +32,14 @@ if [ -r /etc/os-release ]; then
         xvfb fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-cyrillic xfonts-scalable
         fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf
       ) ;;
+    debian:12) # bookworm has no xfonts-cyrillic
+      PLAYWRIGHT_CHROMIUM_PACKAGES=(
+        libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2
+        libdbus-1-3 libdrm2 libgbm1 libglib2.0-0 libnspr4 libnss3 libpango-1.0-0 libx11-6
+        libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 libxrandr2
+        xvfb fonts-noto-color-emoji fonts-unifont libfontconfig1 libfreetype6 xfonts-scalable
+        fonts-liberation fonts-ipafont-gothic fonts-wqy-zenhei fonts-tlwg-loma-otf fonts-freefont-ttf
+      ) ;;
   esac
 fi
 apt_install --no-install-recommends curl ca-certificates xz-utils build-essential gh git-lfs jq pigz unzip zip zstd groff-base less python3-cryptography python3-yaml bind9-dnsutils "${PLAYWRIGHT_CHROMIUM_PACKAGES[@]}" chrony

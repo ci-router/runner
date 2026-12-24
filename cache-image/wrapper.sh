@@ -7,6 +7,8 @@
 # fake 0 would read as "idle" and trigger a downsize. The CI_ROUTER_* overrides
 # below exist for tests only; production leaves them unset.
 set -u
+DW=${CI_ROUTER_DOCKER_WANTED_FILE:-/var/tmp/ci-router-docker-wanted}
+rm -f "$DW"
 # Kept in this shell only, so a step printing its environment does not send them to GitHub's logs.
 # This is log hygiene, not a barrier: the job is root here and can read the listener's command line.
 JIT=$JIT_CONFIG
@@ -1752,23 +1754,49 @@ function restoreDockerStore(pinned) {
 }
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-// A dockerd that exited but was not reaped still matches pgrep: a non-root runner is exec'd under runuser, which waits
+// A dockerd that exited but was not reaped still has a /proc entry: a non-root runner is exec'd under runuser, which waits
 // only for its own child, so the dockerd the bootstrap started in the background stays a zombie after the stop. A zombie
-// is not running; a pid whose state cannot be read counts as running.
+// is not running, and neither is a pid that is gone; a pid whose state cannot be read counts as running.
 function zombie(pid) {
   try {
     const stat = fs.readFileSync(ROOT + '/proc/' + pid + '/stat', 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
   } catch (e) {
-    return false;
+    return Boolean(e) && e.code === 'ENOENT';
   }
 }
-const dockerdRunning = () => {
-  const r = run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true });
-  if (!r.ok) return false;
-  const pids = r.out.split('\n').map((s) => s.trim()).filter((s) => /^[0-9]+$/.test(s));
-  return pids.length === 0 || pids.some((pid) => !zombie(pid));
-};
+// The state of the daemon, read from /proc (no procps needed): 'running' when a process whose comm is dockerd is not a
+// zombie, 'absent' when none is, 'unknown' when /proc or a comm cannot be read. Nothing treats unknown as absent or as
+// something to signal or restart: the docker step fails first.
+function dockerdState() {
+  try {
+    let running = false;
+    for (const n of fs.readdirSync(ROOT + '/proc')) {
+      if (!/^[0-9]+$/.test(n)) continue;
+      let comm;
+      try {
+        comm = fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim();
+      } catch (e) {
+        if (e && e.code === 'ENOENT') continue;
+        return 'unknown';
+      }
+      if (comm === 'dockerd' && !zombie(n)) running = true;
+    }
+    return running ? 'running' : 'absent';
+  } catch (e) {
+    return 'unknown';
+  }
+}
+const dockerdRunning = () => dockerdState() !== 'absent';
+function dockerdPid() {
+  try {
+    for (const n of fs.readdirSync(ROOT + '/proc'))
+      if (/^[0-9]+$/.test(n) && fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim() === 'dockerd') return n;
+  } catch (e) {
+    return '';
+  }
+  return '';
+}
 // A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
 // runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
 // and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
@@ -1785,7 +1813,7 @@ function captureDockerd() {
     dockerdAsFound = null;
   }
   try {
-    const pid = (run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).out.split('\n')[0] || '').trim();
+    const pid = dockerdPid();
     if (!/^[0-9]+$/.test(pid)) return;
     const argv = fs.readFileSync(ROOT + '/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
     if (argv.length === 0 || !DOCKERD_BIN.test(argv[0])) return;
@@ -1814,12 +1842,16 @@ function foundDockerd() {
   }
 }
 function plainDockerStop() {
-  if (!dockerdRunning()) return true;
+  const found = dockerdState();
+  if (found === 'absent') return true;
+  if (found === 'unknown') return false;
   captureDockerd();
   run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
   const until = Date.now() + 20000;
   while (Date.now() < until) {
-    if (!dockerdRunning()) return true;
+    const now = dockerdState();
+    if (now === 'absent') return true;
+    if (now === 'unknown') return false;
     pause(200);
   }
   return false;
@@ -1849,15 +1881,20 @@ function plainDockerStart() {
 // A guest may run Docker without both systemd units (no docker.socket, or no unit at all): systemctl stop of a unit that
 // is not loaded exits non-zero though nothing needs stopping. Stop what is loaded, then require that no dockerd runs.
 function systemdDockerStop() {
-  if (run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok) return true;
-  const loaded = ['docker.socket', 'docker.service'].filter(
+  // Lizard (the provider's boot installs it): the unit that runs the wrapper's dockerd. It is named apart from docker.service
+  // so a Docker package installed later keeps its own unit.
+  const units = ['docker.socket', 'docker.service'];
+  if (fs.existsSync(ROOT + '/etc/systemd/system/lizard-dockerd.service')) units.push('lizard-dockerd.service');
+  if (run('systemctl', ['stop'].concat(units), { timeout: 20000, force: true }).ok) return true;
+  const loaded = units.filter(
     (unit) => run('systemctl', ['show', '-p', 'LoadState', '--value', unit], { timeout: 10000, force: true }).out.trim() === 'loaded',
   );
   if (loaded.length > 0 && !run('systemctl', ['stop'].concat(loaded), { timeout: 20000, force: true }).ok) return false;
   return !dockerdRunning();
 }
 const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : systemdDockerStop());
-const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
+// The units that were active when the mount began are the ones started again (Lizard's lizard-dockerd.service when that ran).
+const dockerStart = (units) => (PLAIN_DOCKER ? plainDockerStart() : (units && units.length ? units : ['docker.service']).every((u) => run('systemctl', ['start', u], { timeout: 20000, force: true }).ok));
 
 async function unmount(p) {
   for (let i = 0; i < 3; i++) {
@@ -1889,7 +1926,7 @@ async function teardown(st, restartDocker) {
     st.docker.pinned = null;
   }
   if (st.docker.stopped && restartDocker && st.docker.wasActive) {
-    if (dockerStart()) st.docker.stopped = false;
+    if (dockerStart(st.docker.units)) st.docker.stopped = false;
     else note('docker_failed');
   }
   if (st.mounted) {
@@ -2492,6 +2529,29 @@ function cargoSplit(st) {
   console.log(reason ? 'ci-router: cargo build dir not set (' + reason + ')' : 'ci-router: cargo build dir set (' + PROFILE_CARGO_SPLIT + ')');
 }
 
+const NX_INDEX_MS = num('CI_ROUTER_VOLUME_NX_INDEX_MS', 3000);
+const NX_INDEX_ENTRIES = num('CI_ROUTER_VOLUME_NX_INDEX_ENTRIES', 150000);
+const NX_CHILD = "'use strict';\nconst fs = require('fs');\nconst path = require('path');\nconst ROOT = process.env.CI_ROUTER_VOLUME_ROOT || '';\nconst MOUNT = process.argv[1];\nconst WRITABLE = process.argv[2] === 'w';\nconst MAX_ENTRIES = Number(process.argv[3]);\nconst STOP = Date.now() + Number(process.argv[4]);\nconst MAX_ROWS = 200000;\nconst MAX_DB_BYTES = 512 * 1024 * 1024;\nconst MAX_WORKSPACES = 8;\nconst MAX_WRITERS = 8;\nconst DB_FILE = /^[0-9a-f]{32}[.]db$/;\nconst HASH = /^[0-9A-Za-z]{1,128}$/;\nconst SKIP = { node_modules: true, '.git': true };\nconst COLUMNS = ['hash', 'code', 'created_at', 'accessed_at'];\nconst say = (line) => console.log('ci-router: nx index ' + line);\nconst lstat = (p) => fs.lstatSync(p, { throwIfNoEntry: false });\nconst timeUp = () => Date.now() > STOP;\n\n// What Nx's native machine_uid reads on Linux: the first readable of the dbus file and /etc/machine-id, trimmed (an\n// empty file included; an unreadable one is skipped). null = none readable.\nconst ID_FILES = ['/var/lib/dbus/machine-id', '/etc/machine-id'];\nfunction rawMachineId() {\n  for (const file of ID_FILES) {\n    try {\n      return fs.readFileSync(ROOT + file, 'utf8').trim();\n    } catch (e) {\n      continue;\n    }\n  }\n  return null;\n}\n// Only a lower-case 32 hex id is a name this step writes.\nconst machineId = () => {\n  const id = rawMachineId();\n  return id !== null && DB_FILE.test(id + '.db') ? id : '';\n};\n\n// A sandbox without systemd (Munito's fresh one) can boot with no machine id at all, or an empty file: Nx then keeps\n// its index under a fixed fallback name and the writer records no id. Only that case is fixed: a missing or empty file\n// gets a random id (the valid /etc id for an empty dbus file), written atomically; any id already there, a link and a\n// provider's or the fork identity script's id are left exactly as they are.\nfunction writeId(file, id) {\n  const tmp = file + '.ci-router-tmp';\n  try {\n    fs.rmSync(tmp, { force: true });\n    fs.writeFileSync(tmp, id + '\\n', { flag: 'wx', mode: 0o444 });\n    fs.renameSync(tmp, file);\n  } catch (e) {\n    fs.rmSync(tmp, { force: true });\n    throw e;\n  }\n}\nfunction ensureMachineId() {\n  const raw = rawMachineId();\n  if (raw !== null && raw !== '') return false;\n  const etc = ROOT + '/etc/machine-id';\n  const dbus = ROOT + '/var/lib/dbus/machine-id';\n  const etcStat = lstat(etc);\n  const dbusStat = lstat(dbus);\n  if ((etcStat && !etcStat.isFile()) || (dbusStat && !dbusStat.isFile())) return false;\n  let id = '';\n  if (etcStat) {\n    try {\n      id = fs.readFileSync(etc, 'utf8').trim();\n    } catch (e) {\n      return false;\n    }\n  }\n  if (id !== '' && !DB_FILE.test(id + '.db')) return false;\n  if (id === '') {\n    id = require('crypto').randomBytes(16).toString('hex');\n    writeId(etc, id);\n  }\n  if (dbusStat && fs.readFileSync(dbus, 'utf8').trim() === '') writeId(dbus, id);\n  return true;\n}\n\nfunction readWriters(file) {\n  const st = lstat(file);\n  if (!st || !st.isFile() || st.size > 1024) return [];\n  return fs.readFileSync(file, 'utf8').split('\\n').filter((l) => /^[0-9a-f]{32}$/.test(l)).slice(-MAX_WRITERS);\n}\n\nfunction writeWriters(file, ids) {\n  const tmp = file + '.tmp';\n  fs.rmSync(tmp, { force: true });\n  fs.writeFileSync(tmp, ids.join('\\n') + '\\n', { flag: 'wx', mode: 0o644 });\n  fs.renameSync(tmp, file);\n}\n\n// Breadth first over real directories only (a link is never followed), bounded by entries, count and time.\nfunction dataDirs(root) {\n  const found = [];\n  const queue = [root];\n  let seen = 0;\n  while (queue.length > 0) {\n    const cur = queue.shift();\n    const entries = fs.readdirSync(cur, { withFileTypes: true });\n    for (const entry of entries) {\n      if (++seen > MAX_ENTRIES || timeUp()) return { found, complete: false };\n      if (!entry.isDirectory() || SKIP[entry.name] === true) continue;\n      const full = path.join(cur, entry.name);\n      if (entry.name === 'workspace-data') {\n        if (found.length >= MAX_WORKSPACES) return { found, complete: false };\n        found.push(full);\n      } else queue.push(full);\n    }\n  }\n  return { found, complete: true };\n}\n\n// The row count of a clean Nx index (a hot journal or WAL, a foreign or damaged file, another schema and a row without\n// its task directory are null), read without writing to it.\nfunction rowCount(Database, file, cache) {\n  const st = lstat(file);\n  if (!st || !st.isFile() || st.size > MAX_DB_BYTES) return null;\n  const wal = lstat(file + '-wal');\n  if ((wal && wal.size > 0) || lstat(file + '-journal')) return null;\n  const uri = 'file:' + file.replace(/%/g, '%25').replace(/[?#]/g, (c) => (c === '?' ? '%3f' : '%23')) + '?mode=ro&immutable=1';\n  const db = new Database(uri, { readOnly: true });\n  try {\n    const meta = db.prepare(\"SELECT value FROM metadata WHERE key = 'NX_VERSION'\").get();\n    if (!meta || typeof meta.value !== 'string') return null;\n    const columns = db.prepare('PRAGMA table_info(cache_outputs)').all().map((c) => c.name);\n    if (columns.length === 0) return 0;\n    if (!COLUMNS.every((c) => columns.indexOf(c) >= 0)) return null;\n    let n = 0;\n    for (const row of db.prepare('SELECT hash FROM cache_outputs').iterate()) {\n      if (++n > MAX_ROWS || n % 1000 === 0 && timeUp()) return null;\n      if (typeof row.hash !== 'string' || !HASH.test(row.hash)) return null;\n      const dir = lstat(path.join(cache, row.hash));\n      if (!dir || !dir.isDirectory()) return null;\n    }\n    return n;\n  } finally {\n    db.close();\n  }\n}\n\nfunction sidecars(base) {\n  return ['', '-wal', '-shm', '-journal'].some((s) => lstat(base + s));\n}\n\nfunction moveIndex(dir, id, writers, Database) {\n  const names = fs.readdirSync(dir).filter((n) => DB_FILE.test(n));\n  if (names.length === 0) return 'no_index';\n  if (names.indexOf(id + '.db') >= 0) return 'present';\n  const mine = writers.slice().reverse().map((w) => w + '.db').filter((n) => names.indexOf(n) >= 0).slice(0, 4);\n  if (mine.length === 0) return 'unrecorded';\n  const cache = path.join(path.dirname(dir), 'cache');\n  const cacheStat = lstat(cache);\n  if (!cacheStat || !cacheStat.isDirectory()) return 'no_cache';\n  if (!Database) return 'no_sqlite';\n  let best = null;\n  let bestRows = 0;\n  for (const name of mine) {\n    const file = path.join(dir, name);\n    let rows = null;\n    try {\n      rows = rowCount(Database, file, cache);\n    } catch (e) {\n      rows = null;\n    }\n    if (rows !== null && rows > bestRows) {\n      best = file;\n      bestRows = rows;\n    }\n  }\n  if (!best) return 'unusable';\n  const dest = path.join(dir, id + '.db');\n  if (sidecars(dest)) return 'unusable';\n  fs.renameSync(best, dest);\n  return '';\n}\n\nfunction main() {\n  const mount = lstat(MOUNT);\n  if (!mount || !mount.isDirectory()) return;\n  const data = lstat(path.join(MOUNT, 'data'));\n  const root = path.join(MOUNT, 'data', 'cache');\n  const cacheRoot = lstat(root);\n  if (!data || !data.isDirectory() || data.dev !== mount.dev || !cacheRoot || !cacheRoot.isDirectory() || cacheRoot.dev !== mount.dev) return;\n  let id = machineId();\n  if (!id && ensureMachineId()) {\n    id = machineId();\n    say('machine id created');\n  }\n  if (!id) {\n    say('not moved (no_machine_id)');\n    return;\n  }\n  const marker = path.join(MOUNT, \".ci-router-nx-writers\");\n  const writers = readWriters(marker);\n  let Database = null;\n  try {\n    Database = require('node:sqlite').DatabaseSync;\n  } catch (e) {\n    Database = null;\n  }\n  if (WRITABLE && writers.indexOf(id) < 0) {\n    try {\n      writeWriters(marker, writers.concat([id]).slice(-MAX_WRITERS));\n    } catch (e) {\n      say('not moved (other)');\n      return;\n    }\n    say('writer recorded');\n  }\n  const scan = dataDirs(root);\n  for (const dir of scan.found) {\n    let reason = 'other';\n    try {\n      reason = moveIndex(dir, id, writers, Database);\n    } catch (e) {\n      reason = 'other';\n    }\n    say(reason ? 'not moved (' + reason + ')' : 'moved to this machine id');\n  }\n  if (scan.found.length === 0) say('not moved (no_workspace)');\n  if (!scan.complete) say('scan stopped (limit)');\n}\n\ntry {\n  main();\n} catch (e) {\n  say('not moved (other)');\n}\n";
+
+function nxIndex(st) {
+  const ms = Math.min(NX_INDEX_MS, left());
+  if (!(ms > 500)) return;
+  const r = childProcess.spawnSync(process.execPath, ['--no-warnings', '--max-old-space-size=192', '-e', NX_CHILD, MOUNT, st.writable ? 'w' : 'r', String(NX_INDEX_ENTRIES), String(ms)], {
+    encoding: 'utf8',
+    timeout: ms + 500,
+    killSignal: 'SIGKILL',
+    stdio: ['ignore', 'pipe', 'ignore'],
+    maxBuffer: 65536,
+  });
+  if (r.error) {
+    console.log('ci-router: nx index not moved (timeout)');
+    return;
+  }
+  for (const line of String(r.stdout || '').split(String.fromCharCode(10))) {
+    if (/^ci-router: nx index (moved to this machine id|machine id created|writer recorded|not moved [(][a-z_]+[)]|scan stopped [(]limit[)])$/.test(line)) console.log(line);
+  }
+}
+
 const START_MS = num('CI_ROUTER_VOLUME_START_MS', 45000);
 const ARCHIVE_START_MS = num('CI_ROUTER_VOLUME_START_MS', 105000);
 
@@ -2754,8 +2814,20 @@ async function mountAll(boot, st, claims) {
     if (!bindDir(st, path.join(MOUNT, 'data', name), ROOT + DIRS[name], un.fresh, 'tree')) return 'bind_failed';
   }
 
+  if (boot.kind !== 'fscrypt') {
+    try {
+      nxIndex(st);
+    } catch (e) {
+      console.log('ci-router: nx index not moved (other)');
+    }
+  }
+
   if (lookPath('docker')) {
-    st.docker.wasActive = PLAIN_DOCKER ? dockerdRunning() : run('systemctl', ['is-active', '--quiet', 'docker.service'], { timeout: 10000 }).ok;
+    // An unreadable daemon state stops the step before anything is stopped, signalled, bound or restarted.
+    if (dockerdState() === 'unknown') return 'docker_failed';
+    const active = (unit) => run('systemctl', ['is-active', '--quiet', unit], { timeout: 10000 }).ok;
+    st.docker.units = PLAIN_DOCKER ? [] : ['docker.service', 'lizard-dockerd.service'].filter((u) => (u === 'docker.service' || fs.existsSync(ROOT + '/etc/systemd/system/' + u)) && active(u));
+    st.docker.wasActive = PLAIN_DOCKER ? dockerdRunning() : st.docker.units.length > 0;
     st.docker.stopped = true;
     saveState(st);
     if (!dockerStop()) return 'docker_failed';
@@ -2764,7 +2836,7 @@ async function mountAll(boot, st, claims) {
     saveState(st);
     st.docker.pinned = pinDockerStore();
     saveState(st);
-    if (st.docker.wasActive && !dockerStart()) return 'docker_failed';
+    if (st.docker.wasActive && !dockerStart(st.docker.units)) return 'docker_failed';
     st.docker.stopped = false;
     saveState(st);
   }
@@ -3010,23 +3082,49 @@ function restoreDockerStore(pinned) {
 }
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-// A dockerd that exited but was not reaped still matches pgrep: a non-root runner is exec'd under runuser, which waits
+// A dockerd that exited but was not reaped still has a /proc entry: a non-root runner is exec'd under runuser, which waits
 // only for its own child, so the dockerd the bootstrap started in the background stays a zombie after the stop. A zombie
-// is not running; a pid whose state cannot be read counts as running.
+// is not running, and neither is a pid that is gone; a pid whose state cannot be read counts as running.
 function zombie(pid) {
   try {
     const stat = fs.readFileSync(ROOT + '/proc/' + pid + '/stat', 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
   } catch (e) {
-    return false;
+    return Boolean(e) && e.code === 'ENOENT';
   }
 }
-const dockerdRunning = () => {
-  const r = run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true });
-  if (!r.ok) return false;
-  const pids = r.out.split('\n').map((s) => s.trim()).filter((s) => /^[0-9]+$/.test(s));
-  return pids.length === 0 || pids.some((pid) => !zombie(pid));
-};
+// The state of the daemon, read from /proc (no procps needed): 'running' when a process whose comm is dockerd is not a
+// zombie, 'absent' when none is, 'unknown' when /proc or a comm cannot be read. Nothing treats unknown as absent or as
+// something to signal or restart: the docker step fails first.
+function dockerdState() {
+  try {
+    let running = false;
+    for (const n of fs.readdirSync(ROOT + '/proc')) {
+      if (!/^[0-9]+$/.test(n)) continue;
+      let comm;
+      try {
+        comm = fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim();
+      } catch (e) {
+        if (e && e.code === 'ENOENT') continue;
+        return 'unknown';
+      }
+      if (comm === 'dockerd' && !zombie(n)) running = true;
+    }
+    return running ? 'running' : 'absent';
+  } catch (e) {
+    return 'unknown';
+  }
+}
+const dockerdRunning = () => dockerdState() !== 'absent';
+function dockerdPid() {
+  try {
+    for (const n of fs.readdirSync(ROOT + '/proc'))
+      if (/^[0-9]+$/.test(n) && fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim() === 'dockerd') return n;
+  } catch (e) {
+    return '';
+  }
+  return '';
+}
 // A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
 // runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
 // and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
@@ -3043,7 +3141,7 @@ function captureDockerd() {
     dockerdAsFound = null;
   }
   try {
-    const pid = (run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).out.split('\n')[0] || '').trim();
+    const pid = dockerdPid();
     if (!/^[0-9]+$/.test(pid)) return;
     const argv = fs.readFileSync(ROOT + '/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
     if (argv.length === 0 || !DOCKERD_BIN.test(argv[0])) return;
@@ -3072,12 +3170,16 @@ function foundDockerd() {
   }
 }
 function plainDockerStop() {
-  if (!dockerdRunning()) return true;
+  const found = dockerdState();
+  if (found === 'absent') return true;
+  if (found === 'unknown') return false;
   captureDockerd();
   run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
   const until = Date.now() + 20000;
   while (Date.now() < until) {
-    if (!dockerdRunning()) return true;
+    const now = dockerdState();
+    if (now === 'absent') return true;
+    if (now === 'unknown') return false;
     pause(200);
   }
   return false;
@@ -3107,15 +3209,20 @@ function plainDockerStart() {
 // A guest may run Docker without both systemd units (no docker.socket, or no unit at all): systemctl stop of a unit that
 // is not loaded exits non-zero though nothing needs stopping. Stop what is loaded, then require that no dockerd runs.
 function systemdDockerStop() {
-  if (run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok) return true;
-  const loaded = ['docker.socket', 'docker.service'].filter(
+  // Lizard (the provider's boot installs it): the unit that runs the wrapper's dockerd. It is named apart from docker.service
+  // so a Docker package installed later keeps its own unit.
+  const units = ['docker.socket', 'docker.service'];
+  if (fs.existsSync(ROOT + '/etc/systemd/system/lizard-dockerd.service')) units.push('lizard-dockerd.service');
+  if (run('systemctl', ['stop'].concat(units), { timeout: 20000, force: true }).ok) return true;
+  const loaded = units.filter(
     (unit) => run('systemctl', ['show', '-p', 'LoadState', '--value', unit], { timeout: 10000, force: true }).out.trim() === 'loaded',
   );
   if (loaded.length > 0 && !run('systemctl', ['stop'].concat(loaded), { timeout: 20000, force: true }).ok) return false;
   return !dockerdRunning();
 }
 const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : systemdDockerStop());
-const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
+// The units that were active when the mount began are the ones started again (Lizard's lizard-dockerd.service when that ran).
+const dockerStart = (units) => (PLAIN_DOCKER ? plainDockerStart() : (units && units.length ? units : ['docker.service']).every((u) => run('systemctl', ['start', u], { timeout: 20000, force: true }).ok));
 
 async function unmount(p) {
   for (let i = 0; i < 3; i++) {
@@ -3147,7 +3254,7 @@ async function teardown(st, restartDocker) {
     st.docker.pinned = null;
   }
   if (st.docker.stopped && restartDocker && st.docker.wasActive) {
-    if (dockerStart()) st.docker.stopped = false;
+    if (dockerStart(st.docker.units)) st.docker.stopped = false;
     else note('docker_failed');
   }
   if (st.mounted) {
@@ -3481,23 +3588,49 @@ function restoreDockerStore(pinned) {
 }
 
 const pause = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-// A dockerd that exited but was not reaped still matches pgrep: a non-root runner is exec'd under runuser, which waits
+// A dockerd that exited but was not reaped still has a /proc entry: a non-root runner is exec'd under runuser, which waits
 // only for its own child, so the dockerd the bootstrap started in the background stays a zombie after the stop. A zombie
-// is not running; a pid whose state cannot be read counts as running.
+// is not running, and neither is a pid that is gone; a pid whose state cannot be read counts as running.
 function zombie(pid) {
   try {
     const stat = fs.readFileSync(ROOT + '/proc/' + pid + '/stat', 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
   } catch (e) {
-    return false;
+    return Boolean(e) && e.code === 'ENOENT';
   }
 }
-const dockerdRunning = () => {
-  const r = run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true });
-  if (!r.ok) return false;
-  const pids = r.out.split('\n').map((s) => s.trim()).filter((s) => /^[0-9]+$/.test(s));
-  return pids.length === 0 || pids.some((pid) => !zombie(pid));
-};
+// The state of the daemon, read from /proc (no procps needed): 'running' when a process whose comm is dockerd is not a
+// zombie, 'absent' when none is, 'unknown' when /proc or a comm cannot be read. Nothing treats unknown as absent or as
+// something to signal or restart: the docker step fails first.
+function dockerdState() {
+  try {
+    let running = false;
+    for (const n of fs.readdirSync(ROOT + '/proc')) {
+      if (!/^[0-9]+$/.test(n)) continue;
+      let comm;
+      try {
+        comm = fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim();
+      } catch (e) {
+        if (e && e.code === 'ENOENT') continue;
+        return 'unknown';
+      }
+      if (comm === 'dockerd' && !zombie(n)) running = true;
+    }
+    return running ? 'running' : 'absent';
+  } catch (e) {
+    return 'unknown';
+  }
+}
+const dockerdRunning = () => dockerdState() !== 'absent';
+function dockerdPid() {
+  try {
+    for (const n of fs.readdirSync(ROOT + '/proc'))
+      if (/^[0-9]+$/.test(n) && fs.readFileSync(ROOT + '/proc/' + n + '/comm', 'utf8').trim() === 'dockerd') return n;
+  } catch (e) {
+    return '';
+  }
+  return '';
+}
 // A plain dockerd is stopped by signal, started again in its own session without the runner's RUNNER_TRACKING_ID (the
 // runner's orphan cleanup would kill it), and up only once the socket answers. It is started as it was found: its argv
 // and a few daemon variables are read before the stop (Orble's orble-dockerd runs it with flags against a containerd of
@@ -3514,7 +3647,7 @@ function captureDockerd() {
     dockerdAsFound = null;
   }
   try {
-    const pid = (run('pgrep', ['-x', 'dockerd'], { timeout: 5000, force: true }).out.split('\n')[0] || '').trim();
+    const pid = dockerdPid();
     if (!/^[0-9]+$/.test(pid)) return;
     const argv = fs.readFileSync(ROOT + '/proc/' + pid + '/cmdline', 'utf8').split('\0').filter(Boolean);
     if (argv.length === 0 || !DOCKERD_BIN.test(argv[0])) return;
@@ -3543,12 +3676,16 @@ function foundDockerd() {
   }
 }
 function plainDockerStop() {
-  if (!dockerdRunning()) return true;
+  const found = dockerdState();
+  if (found === 'absent') return true;
+  if (found === 'unknown') return false;
   captureDockerd();
   run('pkill', ['-TERM', '-x', 'dockerd'], { timeout: 5000, force: true });
   const until = Date.now() + 20000;
   while (Date.now() < until) {
-    if (!dockerdRunning()) return true;
+    const now = dockerdState();
+    if (now === 'absent') return true;
+    if (now === 'unknown') return false;
     pause(200);
   }
   return false;
@@ -3578,15 +3715,20 @@ function plainDockerStart() {
 // A guest may run Docker without both systemd units (no docker.socket, or no unit at all): systemctl stop of a unit that
 // is not loaded exits non-zero though nothing needs stopping. Stop what is loaded, then require that no dockerd runs.
 function systemdDockerStop() {
-  if (run('systemctl', ['stop', 'docker.socket', 'docker.service'], { timeout: 20000, force: true }).ok) return true;
-  const loaded = ['docker.socket', 'docker.service'].filter(
+  // Lizard (the provider's boot installs it): the unit that runs the wrapper's dockerd. It is named apart from docker.service
+  // so a Docker package installed later keeps its own unit.
+  const units = ['docker.socket', 'docker.service'];
+  if (fs.existsSync(ROOT + '/etc/systemd/system/lizard-dockerd.service')) units.push('lizard-dockerd.service');
+  if (run('systemctl', ['stop'].concat(units), { timeout: 20000, force: true }).ok) return true;
+  const loaded = units.filter(
     (unit) => run('systemctl', ['show', '-p', 'LoadState', '--value', unit], { timeout: 10000, force: true }).out.trim() === 'loaded',
   );
   if (loaded.length > 0 && !run('systemctl', ['stop'].concat(loaded), { timeout: 20000, force: true }).ok) return false;
   return !dockerdRunning();
 }
 const dockerStop = () => (PLAIN_DOCKER ? plainDockerStop() : systemdDockerStop());
-const dockerStart = () => (PLAIN_DOCKER ? plainDockerStart() : run('systemctl', ['start', 'docker.service'], { timeout: 20000, force: true }).ok);
+// The units that were active when the mount began are the ones started again (Lizard's lizard-dockerd.service when that ran).
+const dockerStart = (units) => (PLAIN_DOCKER ? plainDockerStart() : (units && units.length ? units : ['docker.service']).every((u) => run('systemctl', ['start', u], { timeout: 20000, force: true }).ok));
 
 async function unmount(p) {
   for (let i = 0; i < 3; i++) {
@@ -3618,7 +3760,7 @@ async function teardown(st, restartDocker) {
     st.docker.pinned = null;
   }
   if (st.docker.stopped && restartDocker && st.docker.wasActive) {
-    if (dockerStart()) st.docker.stopped = false;
+    if (dockerStart(st.docker.units)) st.docker.stopped = false;
     else note('docker_failed');
   }
   if (st.mounted) {
@@ -4025,6 +4167,8 @@ N="$D/externals/node24/bin/node"
 if [ -x "$N" ]; then
   DOCKER_WAS=0
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet docker.service 2>/dev/null; then DOCKER_WAS=1; fi
+  LIZ_WAS=0
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet lizard-dockerd.service 2>/dev/null; then LIZ_WAS=1; fi
   if [ "$DOCKER_WAS" = 0 ] && { ! command -v systemctl >/dev/null 2>&1 || [ ! -e /run/systemd/system ]; } && pgrep -x dockerd >/dev/null 2>&1; then DOCKER_WAS=2; fi
   if command -v timeout >/dev/null 2>&1; then
     timeout -k 2 150 "$N" "$D/ci-router-volume-start.cjs" "$D/ci-router-volume" </dev/null
@@ -4033,6 +4177,9 @@ if [ -x "$N" ]; then
   fi
   if [ "$DOCKER_WAS" = 1 ] && ! systemctl is-active --quiet docker.service 2>/dev/null; then
     systemctl start docker.service >/dev/null 2>&1 || true
+  fi
+  if [ "$LIZ_WAS" = 1 ] && ! systemctl is-active --quiet lizard-dockerd.service 2>/dev/null; then
+    systemctl start lizard-dockerd.service >/dev/null 2>&1 || true
   fi
   if [ "$DOCKER_WAS" = 2 ] && ! pgrep -x dockerd >/dev/null 2>&1; then
     ( unset RUNNER_TRACKING_ID; "$N" "$D/ci-router-volume-start.cjs" "$D/ci-router-volume" restart-dockerd </dev/null >/dev/null 2>&1 & ) || true
@@ -4634,6 +4781,8 @@ NETTX=$(num "$(awk '
   }
   END { if (seen) printf "%.0f", s }' "$PROCFS/net/dev" 2>/dev/null)")
 
+DOCKER_WANTED=false
+[ -e "$DW" ] && DOCKER_WANTED=true
 # The commit and ref the job saw (GITHUB_SHA / GITHUB_REF), as the job-started hook wrote them. JOB-REPORTED,
 # never authoritative: a job step can overwrite the file. Only values of the exact expected shape are sent
 # (that is also what keeps the printf'd JSON below safe); anything else is null.
@@ -4746,8 +4895,8 @@ if(j!=""||m)printf "{\"markers\":{%s},\"workerExitCode\":%s,\"errors\":[%s]}",j,
 RUNNER_DIAG=$(runner_diag)
 case "$RUNNER_DIAG" in "{"*"}") ;; *) RUNNER_DIAG=null ;; esac
 
-BODY=$(printf '{"durationSec": %s, "cpuStealPct": %s, "memPeakPct": %s, "cpuAvgPct": %s, "cpuSatPct": %s, "cpuIowaitPct": %s, "diskPeakPct": %s, "oomKills": %s, "samples": %s, "exitCode": %s, "vcpus": %s, "memTotalMb": %s, "status": "%s", "vmUptimeAtStartSec": %s, "runnerUpSec": %s, "jobStartSec": %s, "jobEndSec": %s, "poweroffSec": %s, "netTxBytes": %s, "netRxBytes": %s, "testedSha": %s, "testedRef": %s, "probe": %s, "hostCpu": %s, "hostProbes": %s, "profileSamplesTaken": %s, "profileStop": %s, "runnerDiag": %s, "cache": %s}' \
-  "$DURATION" "$STEAL" "$MEMP" "$CPUAVG" "$CPUSAT" "$CPUIOW" "$DISKP" "$OOMKILLS" "$SAMPLES" "$RC" "$VCPUS" "$MEMTOTAL" "$STATUS" "$UPSTART" "$RUNNERUP" "$JOBSTART" "$JOBEND" "$POWEROFFSEC" "$NETTX" "$NETRX" "$TESTED_SHA" "$TESTED_REF" "$PROBE_JSON" "$HOSTCPU" "$HOSTPROBES" "$PROFTAKEN" "$PROFSTOP" "$RUNNER_DIAG" "$CACHE_JSON")
+BODY=$(printf '{"durationSec": %s, "cpuStealPct": %s, "memPeakPct": %s, "cpuAvgPct": %s, "cpuSatPct": %s, "cpuIowaitPct": %s, "diskPeakPct": %s, "oomKills": %s, "samples": %s, "exitCode": %s, "vcpus": %s, "memTotalMb": %s, "status": "%s", "vmUptimeAtStartSec": %s, "runnerUpSec": %s, "jobStartSec": %s, "jobEndSec": %s, "poweroffSec": %s, "netTxBytes": %s, "netRxBytes": %s, "testedSha": %s, "testedRef": %s, "probe": %s, "hostCpu": %s, "hostProbes": %s, "profileSamplesTaken": %s, "profileStop": %s, "dockerWanted": %s, "runnerDiag": %s, "cache": %s}' \
+  "$DURATION" "$STEAL" "$MEMP" "$CPUAVG" "$CPUSAT" "$CPUIOW" "$DISKP" "$OOMKILLS" "$SAMPLES" "$RC" "$VCPUS" "$MEMTOTAL" "$STATUS" "$UPSTART" "$RUNNERUP" "$JOBSTART" "$JOBEND" "$POWEROFFSEC" "$NETTX" "$NETRX" "$TESTED_SHA" "$TESTED_REF" "$PROBE_JSON" "$HOSTCPU" "$HOSTPROBES" "$PROFTAKEN" "$PROFSTOP" "$DOCKER_WANTED" "$RUNNER_DIAG" "$CACHE_JSON")
 
 curl -fsS -m 10 -X POST "$CIROUTER_TELEMETRY_URL" \
   -H "Authorization: Bearer $TELEMETRY_TOKEN" \
